@@ -1,0 +1,27 @@
+From 419b7ffec7e9db2001b343c840283bbc1e8638cf Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Thu, 26 Nov 2026 17:15:17 +0800
+Subject: [PATCH] Disable Ollama thinking for translation requests
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ pdf2zh/translator.py | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/pdf2zh/translator.py b/pdf2zh/translator.py
+index 8431fca6..b55f3fad 100644
+--- a/pdf2zh/translator.py
++++ b/pdf2zh/translator.py
+@@ -323,6 +323,9 @@ class OllamaTranslator(BaseTranslator):
+             model=self.model,
+             messages=self.prompt(text, self.prompt_template),
+             options=self.options,
++            # Local patch: thinking models (qwen3.5 etc.) otherwise spend thousands
++            # of tokens reasoning per paragraph (measured 55s vs 0.4s per sentence).
++            think=False,
+         )
+         content = self._remove_cot_content(response.message.content or "")
+         return content.strip()
+-- 
+2.56.0.windows.4
+

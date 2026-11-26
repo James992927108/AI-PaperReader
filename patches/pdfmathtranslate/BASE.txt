@@ -1,0 +1,8 @@
+﻿upstream: https://github.com/PDFMathTranslate/PDFMathTranslate.git
+base:     2648e4d3d002f3116f4171da839c4295e05608eb
+branch:   local/ollama-no-think
+
+# 重新套用：
+#   git clone https://github.com/PDFMathTranslate/PDFMathTranslate.git
+#   git -C <repo> checkout -b local/ollama-no-think 2648e4d3d002f3116f4171da839c4295e05608eb
+#   git -C <repo> am patches\pdfmathtranslate\*.patch

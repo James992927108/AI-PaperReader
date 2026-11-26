@@ -1,0 +1,18 @@
+# 只追蹤「設定與修改」：腳本、說明、prompt、本機 patch。
+# 下列內容不進版控：體積大、可重新產生，或含有文件內容 / 個人資料。
+
+# 執行檔與模型（可重新建置或下載）
+/apps/
+/models/
+/downloads/
+/toolchain/
+
+# 上游原始碼：各自是獨立 git repo，本機修改另外匯出到 patches/
+/src/
+
+# 個人資料：Eatastar 資料庫、開過的 PDF 副本、翻譯快取（可能含 NDA 內容）
+/data/
+/papers/
+
+# 執行紀錄
+/logs/

@@ -1,0 +1,5 @@
+# patch 要逐位元組保留，否則 git am 會因換行轉換而失敗
+*.patch -text
+# Windows 腳本固定 CRLF
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

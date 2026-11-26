@@ -1,0 +1,46 @@
+From 20793bb3b11184490b8acd1cd82ad75a29da4d4b Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Thu, 26 Nov 2026 17:15:16 +0800
+Subject: [PATCH 1/3] Disable reasoning for Ollama model aliases containing
+ nothink
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/model-network.cjs | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/outputs/client/desktop/model-network.cjs b/outputs/client/desktop/model-network.cjs
+index 24c22d7..6f6a761 100644
+--- a/outputs/client/desktop/model-network.cjs
++++ b/outputs/client/desktop/model-network.cjs
+@@ -1,9 +1,27 @@
++/**
++ * Local patch: Ollama thinking models (e.g. qwen3.5) reason by default, which adds
++ * 40-80 s before a short answer. A model whose name contains "nothink" (an
++ * `ollama cp` alias of the same weights) is sent with reasoning disabled, so the
++ * reader can choose per question between a fast alias and the thinking model.
++ */
++function disableReasoningForNoThinkModels(url, init) {
++  if (!url.pathname.endsWith('/chat/completions') || typeof init.body !== 'string' || !init.body.includes('nothink')) return init;
++  try {
++    const body = JSON.parse(init.body);
++    if (typeof body.model === 'string' && body.model.includes('nothink')) {
++      return { ...init, body: JSON.stringify({ ...body, reasoning_effort: 'none' }) };
++    }
++  } catch { /* Not a JSON body; send unchanged. */ }
++  return init;
++}
++
+ /** Model traffic uses Chromium's system-proxy support, including Windows PAC. */
+ function createModelFetch(modelSession) {
+   if (typeof modelSession?.fetch !== 'function') throw new Error('Desktop network session is unavailable');
+   return async function modelFetch(input, init = {}) {
+     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+     if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid model endpoint');
++    init = disableReasoningForNoThinkModels(url, init);
+     // Refresh this session's proxy configuration before a new request. Never retry
+     // a model POST automatically, and never fall back to Node's direct fetch.
+     const signal = init.signal || (typeof input === 'object' ? input.signal : undefined);
+-- 
+2.56.0.windows.4
+

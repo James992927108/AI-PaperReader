@@ -1,0 +1,8 @@
+﻿upstream: https://github.com/Eatastar/AI-Embedded-Paper-PDF-Reader.git
+base:     7a9cac2db143736c0491a2f0a00c5ea185e044a5
+branch:   local/ollama-nothink-alias
+
+# 重新套用：
+#   git clone https://github.com/Eatastar/AI-Embedded-Paper-PDF-Reader.git
+#   git -C <repo> checkout -b local/ollama-nothink-alias 7a9cac2db143736c0491a2f0a00c5ea185e044a5
+#   git -C <repo> am patches\eatastar\*.patch
