@@ -8,7 +8,7 @@ function Resolve-ConfigPath([string]$relative) {
 }
 
 $OllamaExe   = Resolve-ConfigPath $OllamaConfig.executable
-$EatastarExe = "$Root\apps\eatastar-0.1.45\AI-Embedded-Paper-PDF-Reader.exe"
+$EatastarExe = "$Root\apps\eatastar\AI-Embedded-Paper-PDF-Reader.exe"   # 上一版在 apps\eatastar-prev
 $Pdf2zhExe   = "$Root\apps\pdf2zh\Scripts\pdf2zh.exe"
 
 $env:OLLAMA_HOST   = $OllamaConfig.host          # pdf2zh 也讀這個變數

@@ -6,7 +6,7 @@
 
 | 要做什麼 | 怎麼做 |
 |---|---|
-| 讀論文、問問題 | 雙擊 `start.cmd`（或直接開 `apps\eatastar-0.1.45\AI-Embedded-Paper-PDF-Reader.exe`）。Eatastar 會自己在背景啟動 Ollama，關閉 Eatastar 時一併停止、釋放 VRAM |
+| 讀論文、問問題 | 雙擊 `start.cmd`（或直接開 `apps\eatastar\AI-Embedded-Paper-PDF-Reader.exe`）。Eatastar 會自己在背景啟動 Ollama，關閉 Eatastar 時一併停止、釋放 VRAM |
 | 整份 PDF 翻成中文 | 把 PDF 拖到 `translate.cmd` 上；輸出在 `papers\translated\`（`-mono` 只有譯文、`-dual` 雙語對照） |
 | 只翻部分頁 / 換模型 | `powershell -ExecutionPolicy Bypass -File scripts\translate.ps1 paper.pdf -Pages 1-3 -Model qwen3.5:9b` |
 | 釋放 VRAM | 關閉 Eatastar 即可；只用過翻譯、或 Ollama 殘留時，雙擊 `stop.cmd` |
@@ -34,7 +34,7 @@ Eatastar 已內建兩組本機 Ollama 連線（首頁「AI / API 連線」下拉
 
 | 元件 | 版本 | 來源 | 位置 |
 |---|---|---|---|
-| Eatastar（AI-Embedded-Paper-PDF-Reader） | 0.1.45 | `src\eatastar` 原始碼編譯（`pnpm run build:desktop --zip-only`） | `apps\eatastar-0.1.45` |
+| Eatastar（AI-Embedded-Paper-PDF-Reader） | 本機版 v1.x（上游 0.1.45），見 `CHANGELOG.md` | `src\eatastar` 原始碼編譯（`scripts\build-eatastar.ps1`） | `apps\eatastar`（上一版 `apps\eatastar-prev`） |
 | PDFMathTranslate（pdf2zh） | 1.9.12 | `src\pdfmathtranslate` 原始碼安裝到 venv | `apps\pdf2zh` |
 | Ollama | 0.40.18 | 官方 zip（已比對 SHA256） | `apps\ollama` |
 | 模型 | qwen3.5:9b（問答）、qwen3.5:4b（翻譯）＋ 兩個 `-nothink` 別名 | Ollama registry | `models\ollama` |
@@ -63,7 +63,24 @@ Eatastar 已內建兩組本機 Ollama 連線（首頁「AI / API 連線」下拉
 | repo | branch | 修改內容 |
 |---|---|---|
 | `src\pdfmathtranslate` | `local/ollama-no-think` | `pdf2zh/translator.py`：Ollama 請求加 `think=False`。沒有這個修改，qwen3.5 每段都會先思考數千 token，2 頁卡 15 分鐘以上 |
-| `src\eatastar` | `local/ollama-nothink-alias` | ① `desktop/model-network.cjs`：模型名稱含 `nothink` 時，請求加 `reasoning_effort: "none"`<br>② 介面預設繁體中文；回答與劃詞翻譯 prompt 加上台灣用語<br>③ `desktop/profile-store.cjs`：沒有存過設定時，預設帶入兩組本機 Ollama 連線<br>④ 繁中介面「這里／那里」改為「這裡／那裡」<br>⑤ `desktop/local-ollama.cjs`：開啟時依 `config\ollama.json` 在背景啟動 Ollama，關閉時停止<br>⑥ 左側欄可收合（頂列左側按鈕或 Ctrl+B），狀態會記住 |
+| `src\eatastar` | `local/ollama-nothink-alias` | ① `desktop/model-network.cjs`：模型名稱含 `nothink` 時，請求加 `reasoning_effort: "none"`<br>② 介面預設繁體中文；回答與劃詞翻譯 prompt 加上台灣用語<br>③ `desktop/profile-store.cjs`：沒有存過設定時，預設帶入兩組本機 Ollama 連線<br>④ 繁中介面「這里／那里」改為「這裡／那裡」<br>⑤ `desktop/local-ollama.cjs`：開啟時依 `config\ollama.json` 在背景啟動 Ollama，關閉時停止<br>⑥ 左側欄可收合（頂列左側按鈕或 Ctrl+B），狀態會記住<br>⑦ `src/domain/document-context.ts`：PDF 內容以估算 token 控制在 16k context 內；問題與文件沒有共同字詞時改送各頁開頭概覽<br>⑧ 自訂版本號 v1.x（`package.json` 的 `upstreamVersion` 記上游版本） |
+
+## 版本號（本機自訂，與上游無關）
+
+| 欄位 | 規則 |
+|---|---|
+| 版本 `version` | `MAJOR.MINOR.PATCH`，從 **1.0.0** 起算（上游一直是 0.x，一眼可分辨）。新功能或行為改變升 MINOR，修 bug 升 PATCH |
+| 上游 `upstreamVersion` | 目前基於的上游版本（0.1.45），跟上游同步時才改 |
+| 建置 `buildId` | `YYYYMMDD.n`，同一天第 n 次建置 |
+
+畫面右上角顯示「v1.0.0 · 上游 0.1.45」。每次修改 Eatastar 後，先關閉 Eatastar，再執行：
+
+```powershell
+# -Bump minor（新功能）/ patch（修 bug）/ none（只重建）
+powershell -ExecutionPolicy Bypass -File scripts\build-eatastar.ps1 -Bump minor -Note "這次改了什麼"
+```
+
+腳本依序：更新版本號 → 跑測試（失敗就停止）→ 建置 → 部署到 `apps\eatastar`（舊版移到 `apps\eatastar-prev`）→ 寫入 `CHANGELOG.md`。之後照下方「版本控制」的步驟 commit。
 
 ## 版本控制（git）
 
@@ -87,7 +104,7 @@ Eatastar 已內建兩組本機 Ollama 連線（首頁「AI / API 連線」下拉
 
 ## 升級
 
-- **Eatastar**：`cd src\eatastar && git pull`，在 `outputs\client` 跑 `pnpm install --frozen-lockfile && pnpm test && pnpm run build:desktop --zip-only`，把 `src\eatastar\work\desktop-package-<版本>\release\win-unpacked` 複製成 `apps\eatastar-<新版本>`，改 `scripts\env.ps1` 的 `$EatastarExe`。確認資料正常後才刪舊版資料夾。
+- **Eatastar**：`cd src\eatastar && git pull` 並把本機 branch rebase 上去，再執行 `scripts\build-eatastar.ps1`（見「版本號」）。確認資料正常後才刪 `apps\eatastar-prev`。
 - **pdf2zh**：`cd src\pdfmathtranslate && git pull`，再 `uv pip install --python apps\pdf2zh\Scripts\python.exe .\src\pdfmathtranslate`。
 - **Ollama**：下載新版 `ollama-windows-amd64.zip`，比對 SHA256，覆蓋解壓到 `apps\ollama`。模型不受影響。
 
