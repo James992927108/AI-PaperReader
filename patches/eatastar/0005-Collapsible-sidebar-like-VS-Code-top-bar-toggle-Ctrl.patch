@@ -1,0 +1,114 @@
+From 8a4562c987a3e5b0da930d53ca0f4c135416f3a2 Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Thu, 26 Nov 2026 17:49:34 +0800
+Subject: [PATCH] Collapsible sidebar like VS Code (top-bar toggle, Ctrl+B)
+
+The toggle sits at the left of the top bar and the state is remembered on
+this device. Narrow (mobile) layouts keep their existing overlay menu.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/src/App.tsx             | 19 ++++++++++++++++---
+ outputs/client/src/i18n/messages.ts    |  2 ++
+ outputs/client/src/i18n/traditional.ts |  2 ++
+ outputs/client/src/styles.css          |  5 +++++
+ 4 files changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/outputs/client/src/App.tsx b/outputs/client/src/App.tsx
+index 2d0e72f..2ad8633 100644
+--- a/outputs/client/src/App.tsx
++++ b/outputs/client/src/App.tsx
+@@ -3,7 +3,7 @@ import { useLocale } from './i18n/react';
+ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+ import { AssistantRuntimeProvider, ComposerPrimitive, ThreadPrimitive, useExternalStoreRuntime } from '@assistant-ui/react';
+ import type { ThreadMessageLike } from '@assistant-ui/react';
+-import { ArrowDown, ArrowUp, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Columns2, Download, FileUp, FileText, FolderOpen, Menu, MessageSquare, MessageSquareQuote, Paperclip, PenLine, Plus, RefreshCw, RotateCcw, Settings2, Square, Trash2, X } from 'lucide-react';
++import { ArrowDown, ArrowUp, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Columns2, Download, FileUp, FileText, FolderOpen, Menu, MessageSquare, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, Paperclip, PenLine, Plus, RefreshCw, RotateCcw, Settings2, Square, Trash2, X } from 'lucide-react';
+ import { isEbookKind } from './domain/types';
+ import type { Annotation, ChatMessage, ChatTextReference, Conversation, InputMessage, MessageVersion, ModelSettings, ProfileInput, Workspace } from './domain/types';
+ import { activeVersion, addAssistantVersion, buildMainContext, completeAnnotation, createAssistantMessage, createConversation, createUserMessage, deleteAnnotation, restoreAnnotation, deleteConversation, restoreConversation, prepareAnnotationRequest, updateAnnotationCopy, saveNoteAnnotation } from './domain/workspace';
+@@ -50,6 +50,7 @@ import { figureCache, figureDataURL, type PreparedFigureImage } from './adapters
+ import { updateFigureStrokes } from './domain/workspace';
+ import { DEFAULT_RESPONSE_PROMPT, responsePreference } from './domain/response-language';
+ import { parseDocumentFile, documentFileKind, DOCUMENT_ACCEPT, READER_ACCEPT } from './adapters/documents';
++const SIDEBAR_COLLAPSED_KEY = 'ai-paper-pdf-reader.sidebar-collapsed.v1';
+ 
+ const DEFAULT_SETTINGS: ModelSettings = { mode: 'demo', baseURL: 'https://api.openai.com/v1', model: '', systemPrompt: DEFAULT_RESPONSE_PROMPT, hasApiKey: false, apiFormat: 'openai-chat', profiles: [], activeProfileId: null, persistence: 'session' };
+ type Busy = { conversationId: string; messageId: string; versionId: string; controller: AbortController };
+@@ -83,6 +84,18 @@ export default function App() {
+   const [settingsIntent, setSettingsIntent] = useState<'configure' | 'discover'>('configure');
+   const closeSettings = () => { setSettingsOpen(false); setSettingsIntent('configure'); };
+   const [sidebarOpen, setSidebarOpen] = useState(false);
++  // Local patch: VS Code-style collapsible sidebar (Ctrl+B), remembered on this device.
++  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => { try { return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1'; } catch { return false; } });
++  useEffect(() => { try { window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? '1' : '0'); } catch { /* Preference only. */ } }, [sidebarCollapsed]);
++  useEffect(() => {
++    const onKey = (event: KeyboardEvent) => {
++      if (event.code !== 'KeyB' || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.isComposing || event.repeat) return;
++      event.preventDefault();
++      setSidebarCollapsed(value => !value);
++    };
++    window.addEventListener('keydown', onKey);
++    return () => window.removeEventListener('keydown', onKey);
++  }, []);
+   const [openAnnotationId, setOpenAnnotationId] = useState<string | null>(null);
+   const [notice, setNotice] = useState('');
+   const [mainBusyId, setMainBusyId] = useState<string | null>(null);
+@@ -517,7 +530,7 @@ export default function App() {
+   if (!workspace || !active) return <div className="loading-screen"><PenLine size={30} /><h1>AI-Embedded Paper PDF Reader</h1><p>{t(loadError || t("正在打开你的阅读空间…"))}</p>{loadError && <div className="recovery-toolbar"><button onClick={() => setRecoveryOpen(true)} className="primary-button">{t("从备份恢复")}</button><button onClick={() => location.reload()} className="secondary-button">{t("重新打开")}</button></div>}{recoveryDialog}</div>;
+   return <ChatTextReferenceProvider value={{ enabled: !closing && !fileBusy && !turnBusy && !settingsOpen && !recoveryOpen && !trashOpen, quote: quoteText }}><TranslationProvider settings={settings} scope={`${active.id}:${openDocument?.id || 'chat'}:${readerFocused}`} enabled={!closing && !fileBusy && !turnBusy && !settingsOpen && !recoveryOpen && !trashOpen} onSaveProfile={storeTranslationProfile} onDeleteProfile={removeProfile} onNotify={notify}><div className={'app-shell reader-primary' + (readerFocused ? ' reader-focused' : ' chat-open')}>
+     {sidebarOpen && <button className="mobile-overlay" aria-label={t("关闭对话列表")} onClick={() => setSidebarOpen(false)} />}
+-    <aside className={'sidebar ' + (sidebarOpen ? 'sidebar-open' : '')}>
++    <aside className={'sidebar ' + (sidebarOpen ? 'sidebar-open' : '') + (sidebarCollapsed ? ' sidebar-collapsed' : '')}>
+       <div className="brand"><span className="brand-mark"><PenLine size={20} /></span><span className="brand-name"><span className="brand-title">AI-Embedded Paper PDF Reader</span><small>{t("阅读与批注")}</small></span><button className="icon-button mobile-close" aria-label={t("关闭对话列表")} onClick={() => setSidebarOpen(false)}><X size={18} /></button></div>
+       <button className="new-conversation" disabled={fileBusy} onClick={newConversation}><Plus size={18} />{t("开启新对话")}<span>＋</span></button>
+       <button className="open-reading-file" disabled={fileBusy || mainBusyId !== null} onClick={chooseReaderFile}><BookOpen size={17} />{t("打开 PDF / 电子书")}</button>
+@@ -538,7 +551,7 @@ export default function App() {
+     </aside>
+     <main className="main-pane">
+       <header className="topbar">
+-        <div className="topbar-heading"><button className="icon-button mobile-menu" aria-label={t("打开对话列表")} onClick={() => setSidebarOpen(true)}><Menu size={20} /></button><span>{openDocument && readerFocused ? openDocument.name : active.title}</span><span className="version-badge" title={t("构建 {0} · {1}", [__APP_BUILD__, new Date(__APP_BUILD_TIME__).toLocaleString(getLocale(), { hour12: false })])}>{__APP_VERSION__} · {__APP_BUILD__}</span></div>
++        <div className="topbar-heading"><button className="icon-button sidebar-toggle" aria-label={t(sidebarCollapsed ? '展开侧边栏' : '收起侧边栏')} title={t(sidebarCollapsed ? '展开侧边栏' : '收起侧边栏') + ' (Ctrl+B)'} aria-expanded={!sidebarCollapsed} onClick={() => setSidebarCollapsed(value => !value)}>{sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</button><button className="icon-button mobile-menu" aria-label={t("打开对话列表")} onClick={() => setSidebarOpen(true)}><Menu size={20} /></button><span>{openDocument && readerFocused ? openDocument.name : active.title}</span><span className="version-badge" title={t("构建 {0} · {1}", [__APP_BUILD__, new Date(__APP_BUILD_TIME__).toLocaleString(getLocale(), { hour12: false })])}>{__APP_VERSION__} · {__APP_BUILD__}</span></div>
+         <div className="topbar-actions"><TranslationButton /><div className="reader-mode-actions">{!openDocument && reopenDocument && <button type="button" className="reader-mode-button" aria-label={t('展开文档与聊天并排阅读')} title={t('展开文档：{0}', [reopenDocument.name])} disabled={fileBusy || turnBusy} onClick={() => expandReader('split')}><Columns2 size={17} /><span>{t('展开文档')}</span></button>}<button type="button" className="reader-mode-button" aria-label={t('返回阅读模式')} title={t('返回阅读模式')} disabled={fileBusy || turnBusy} onClick={() => expandReader('focused')}><BookOpen size={17} /><span>{t('阅读模式')}</span></button></div><button className="icon-button" aria-label={t("备份当前对话")} title={t("单独备份这个对话及其文件")} onClick={() => void downloadBackup(active.id)}><Download size={17} /></button><button className={'connection-button ' + (settings.mode === 'demo' ? 'demo-connection' : '')} onClick={() => setSettingsOpen(true)}><span className="status-dot" />{settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")}<Settings2 size={14} /></button></div>
+       </header>
+       <div className={'workspace-content ' + (openDocument ? 'with-reader' : '')}>
+diff --git a/outputs/client/src/i18n/messages.ts b/outputs/client/src/i18n/messages.ts
+index 9d7ea3d..2c0e9a3 100644
+--- a/outputs/client/src/i18n/messages.ts
++++ b/outputs/client/src/i18n/messages.ts
+@@ -1,5 +1,7 @@
+ // UI-owned text only. User messages, paper text and annotations are never passed through this catalog.
+ export const english: Record<string, string> = {
++  "收起侧边栏": "Collapse sidebar",
++  "展开侧边栏": "Expand sidebar",
+   "删除这份备份": "Delete this backup",
+   "删除 {0} 的备份": "Delete the backup from {0}",
+   "删除这份备份？": "Delete this backup?",
+diff --git a/outputs/client/src/i18n/traditional.ts b/outputs/client/src/i18n/traditional.ts
+index 1a8f4e7..cb4b80d 100644
+--- a/outputs/client/src/i18n/traditional.ts
++++ b/outputs/client/src/i18n/traditional.ts
+@@ -1,5 +1,7 @@
+ // UI catalog only; source documents and interpolated values are never converted.
+ export const traditional: Record<string, string> = {
++  "收起侧边栏": "收合側邊欄",
++  "展开侧边栏": "展開側邊欄",
+   "删除这份备份": "刪除此備份",
+   "删除 {0} 的备份": "刪除 {0} 的備份",
+   "删除这份备份？": "刪除此備份？",
+diff --git a/outputs/client/src/styles.css b/outputs/client/src/styles.css
+index de327e8..585a4ca 100644
+--- a/outputs/client/src/styles.css
++++ b/outputs/client/src/styles.css
+@@ -416,3 +416,8 @@ html[dir=rtl] .reader-navigation { direction: rtl; }
+ :lang(en) .document-view-switch button { white-space: normal; line-height: 1.4; }
+ :lang(en) .reader-note-filters { grid-template-columns: 1fr; }
+ :lang(en) .connection-templates { grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); }
++
++/* Local patch: VS Code-style collapsible sidebar (toggle in the top bar, Ctrl+B). */
++.sidebar-toggle { flex-shrink: 0; margin-right: 6px; }
++@media (min-width: 761px) { .sidebar.sidebar-collapsed { display: none; } }
++@media (max-width: 760px) { .sidebar-toggle { display: none; } }
+-- 
+2.56.0.windows.4
+
