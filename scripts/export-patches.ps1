@@ -12,7 +12,7 @@ foreach ($repo in $repos) {
     $base   = (git -C $repo.Path merge-base HEAD origin/HEAD).Trim()
     $branch = (git -C $repo.Path rev-parse --abbrev-ref HEAD).Trim()
     $url    = (git -C $repo.Path remote get-url origin).Trim()
-    git -C $repo.Path format-patch --quiet "$base..HEAD" -o $out
+    git -C $repo.Path format-patch --quiet --no-numbered "$base..HEAD" -o $out
     @"
 upstream: $url
 base:     $base

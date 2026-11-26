@@ -1,0 +1,299 @@
+From 61cd561446c0dbc323355f715b60f3b4d4caf5a8 Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Thu, 26 Nov 2026 17:22:30 +0800
+Subject: [PATCH] Start the local Ollama server together with the reader
+
+Looks for config/ollama.json in the reader folder or up to two parents.
+A running server is reused and left alone; a server the reader started
+is stopped as a process tree on quit so GPU memory is released.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/local-ollama.cjs      | 116 +++++++++++++++++++
+ outputs/client/desktop/main.cjs              |   8 +-
+ outputs/client/scripts/build-desktop.mjs     |   3 +-
+ outputs/client/tests/desktop-startup.test.ts |   1 +
+ outputs/client/tests/local-ollama.test.ts    |  77 ++++++++++++
+ 5 files changed, 203 insertions(+), 2 deletions(-)
+ create mode 100644 outputs/client/desktop/local-ollama.cjs
+ create mode 100644 outputs/client/tests/local-ollama.test.ts
+
+diff --git a/outputs/client/desktop/local-ollama.cjs b/outputs/client/desktop/local-ollama.cjs
+new file mode 100644
+index 0000000..ee7959a
+--- /dev/null
++++ b/outputs/client/desktop/local-ollama.cjs
+@@ -0,0 +1,116 @@
++/**
++ * Local patch: start a bundled local Ollama server together with the reader.
++ *
++ * The reader looks upward from its own folder for `config/ollama.json`. Without
++ * that file nothing happens, so the upstream behavior is unchanged. Paths in the
++ * file are relative to the file itself:
++ *
++ *   { "executable": "../apps/ollama/ollama.exe", "modelsDir": "../models/ollama",
++ *     "logDir": "../logs", "host": "http://127.0.0.1:11434", "env": { "OLLAMA_NO_CLOUD": "1" } }
++ *
++ * A server that is already running is reused and left alone; only a server this
++ * process started is stopped when the reader quits.
++ */
++const { existsSync, readFileSync, mkdirSync, openSync, closeSync } = require('node:fs');
++const { dirname, join, resolve, parse } = require('node:path');
++const { spawn } = require('node:child_process');
++
++const CONFIG_RELATIVE = join('config', 'ollama.json');
++
++// Search the reader folder and at most two parents (e.g. <root>/apps/<reader>),
++// so an unrelated config higher up the drive is never picked up.
++function findConfig(startDir, levels = 3) {
++  let dir = resolve(startDir);
++  const { root } = parse(dir);
++  for (let level = 0; level < levels; level++) {
++    const candidate = join(dir, CONFIG_RELATIVE);
++    if (existsSync(candidate)) return candidate;
++    if (dir === root) break;
++    dir = dirname(dir);
++  }
++  return null;
++}
++
++function loadConfig(configPath) {
++  const raw = JSON.parse(readFileSync(configPath, 'utf8'));
++  const base = dirname(configPath);
++  const host = new URL(raw.host || 'http://127.0.0.1:11434');
++  if (!['127.0.0.1', 'localhost', '[::1]'].includes(host.hostname)) throw new Error('Local Ollama host must be a loopback address');
++  if (typeof raw.executable !== 'string' || !raw.executable) throw new Error('Missing Ollama executable');
++  const env = {};
++  for (const [key, value] of Object.entries(raw.env || {})) {
++    if (!/^[A-Z0-9_]+$/.test(key) || typeof value !== 'string') throw new Error('Invalid Ollama environment entry');
++    env[key] = value;
++  }
++  return {
++    executable: resolve(base, raw.executable),
++    modelsDir: raw.modelsDir ? resolve(base, raw.modelsDir) : null,
++    logDir: raw.logDir ? resolve(base, raw.logDir) : null,
++    host: host.origin,
++    env,
++  };
++}
++
++async function isRunning(host, timeoutMs = 1500) {
++  try {
++    const response = await fetch(host + '/api/version', { signal: AbortSignal.timeout(timeoutMs) });
++    return response.ok;
++  } catch { return false; }
++}
++
++function timestamp(date = new Date()) {
++  const pad = value => String(value).padStart(2, '0');
++  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
++}
++
++/** Returns a controller with stop(); never throws, so the reader always opens. */
++async function startLocalOllama({ startDir, log = () => {}, spawnProcess = spawn, probe = isRunning } = {}) {
++  const idle = { started: false, stop() {} };
++  let config;
++  try {
++    const configPath = findConfig(startDir);
++    if (!configPath) return idle;
++    config = loadConfig(configPath);
++  } catch (error) {
++    log('local-ollama-config-invalid', { message: String(error?.message || error) });
++    return idle;
++  }
++  if (await probe(config.host)) { log('local-ollama-reused', { host: config.host }); return idle; }
++  if (!existsSync(config.executable)) { log('local-ollama-missing', { executable: config.executable }); return idle; }
++
++  let output = 'ignore';
++  let logFd;
++  if (config.logDir) {
++    try {
++      mkdirSync(config.logDir, { recursive: true });
++      logFd = openSync(join(config.logDir, `ollama-${timestamp()}.log`), 'a');
++      output = logFd;
++    } catch { /* Logging is optional. */ }
++  }
++  const env = { ...process.env, ...config.env, OLLAMA_HOST: config.host, ...(config.modelsDir ? { OLLAMA_MODELS: config.modelsDir } : {}) };
++  let child;
++  try {
++    child = spawnProcess(config.executable, ['serve'], { env, windowsHide: true, stdio: ['ignore', output, output] });
++  } catch (error) {
++    log('local-ollama-spawn-failed', { message: String(error?.message || error) });
++    if (logFd !== undefined) closeSync(logFd);
++    return idle;
++  }
++  if (logFd !== undefined) closeSync(logFd); // The child keeps its own handle.
++  child.on?.('error', error => log('local-ollama-error', { message: String(error?.message || error) }));
++  log('local-ollama-started', { pid: child.pid, host: config.host });
++  return {
++    started: true,
++    stop() {
++      if (child.exitCode !== null || child.killed) return;
++      // `ollama serve` starts runner processes that hold the GPU memory; end the whole tree.
++      if (process.platform === 'win32') {
++        try { spawnProcess('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); }
++        catch { child.kill(); }
++      } else child.kill();
++      log('local-ollama-stopped', { pid: child.pid });
++    },
++  };
++}
++
++module.exports = { findConfig, loadConfig, startLocalOllama };
+diff --git a/outputs/client/desktop/main.cjs b/outputs/client/desktop/main.cjs
+index a8e2079..fd6a4bf 100644
+--- a/outputs/client/desktop/main.cjs
++++ b/outputs/client/desktop/main.cjs
+@@ -1,5 +1,6 @@
+ const { app, BrowserWindow, Menu, dialog, session, shell, safeStorage, ipcMain } = require('electron');
+-const { join, resolve } = require('node:path');
++const { join, resolve, dirname } = require('node:path');
++const { startLocalOllama } = require('./local-ollama.cjs');
+ const { randomBytes } = require('node:crypto');
+ const { once } = require('node:events');
+ const { mkdir, readFile, writeFile } = require('node:fs/promises');
+@@ -28,6 +29,7 @@ startupLog.write('main-entered', { version: app.getVersion(), pid: process.pid }
+ const ownsLock = app.requestSingleInstanceLock();
+ let window;
+ let server;
++let localOllama;
+ let desktopSession;
+ let quitting = false;
+ let origin;
+@@ -86,6 +88,8 @@ async function refreshCodeCache() {
+ }
+ async function shutdown() {
+   desktopSession?.flushStorageData();
++  // Local patch: stop the Ollama server only if this reader started it.
++  await localOllama?.then(controller => controller.stop()).catch(() => {});
+   if (server?.listening) {
+     server.closeAllConnections();
+     await new Promise(resolveClose => server.close(resolveClose));
+@@ -131,6 +135,8 @@ if (!ownsLock) {
+   });
+   app.whenReady().then(async () => {
+     startupLog.write('app-ready');
++    // Local patch: bring up the local model server in the background; the window does not wait for it.
++    if (!smoke && typeof process.execPath === 'string') localOllama = startLocalOllama({ startDir: dirname(process.execPath), log: (event, data) => startupLog.write(event, data) });
+     if (process.platform === 'win32') app.setAppUserModelId('com.marginchat.desktop');
+     app.dock?.setIcon(join(__dirname, 'icon.png'));
+     const { createAppServer } = require('./server.cjs');
+diff --git a/outputs/client/scripts/build-desktop.mjs b/outputs/client/scripts/build-desktop.mjs
+index 6183aa8..24615e1 100644
+--- a/outputs/client/scripts/build-desktop.mjs
++++ b/outputs/client/scripts/build-desktop.mjs
+@@ -46,6 +46,7 @@ await copyFile(resolve(root, 'desktop/startup.cjs'), resolve(stage, 'startup.cjs
+ await copyFile(resolve(root, 'desktop/profile-store.cjs'), resolve(stage, 'profile-store.cjs'));
+ await copyFile(resolve(root, 'desktop/model-network.cjs'), resolve(stage, 'model-network.cjs'));
+ await copyFile(resolve(root, 'desktop/request-log.cjs'), resolve(stage, 'request-log.cjs'));
++await copyFile(resolve(root, 'desktop/local-ollama.cjs'), resolve(stage, 'local-ollama.cjs'));
+ for (const name of ['preload.cjs', 'desktop-bridge.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs']) await copyFile(resolve(root, 'desktop', name), resolve(stage, name));
+ await copyFile(resolve(root, 'desktop/icon.png'), resolve(stage, 'icon.png'));
+ // Include actual installed license texts, while keeping source, credentials,
+@@ -132,7 +133,7 @@ async function packageWindows() {
+       directories: { app: stage, output },
+       electronVersion,
+       electronDist: dirname(require('electron')),
+-      files: ['main.cjs', 'startup.cjs', 'profile-store.cjs', 'model-network.cjs', 'request-log.cjs', 'preload.cjs', 'desktop-bridge.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs', 'server.cjs', 'icon.png', 'licenses/**/*', 'dist/**/*', 'package.json'],
++      files: ['main.cjs', 'startup.cjs', 'profile-store.cjs', 'model-network.cjs', 'request-log.cjs', 'local-ollama.cjs', 'preload.cjs', 'desktop-bridge.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs', 'server.cjs', 'icon.png', 'licenses/**/*', 'dist/**/*', 'package.json'],
+       extraFiles: [
+         { from: resolve(root, '../../LICENSE'), to: 'LICENSE' },
+         { from: resolve(stage, 'THIRD-PARTY-NOTICES.txt'), to: 'THIRD-PARTY-NOTICES.txt' },
+diff --git a/outputs/client/tests/desktop-startup.test.ts b/outputs/client/tests/desktop-startup.test.ts
+index 942d70e..3def20e 100644
+--- a/outputs/client/tests/desktop-startup.test.ts
++++ b/outputs/client/tests/desktop-startup.test.ts
+@@ -153,6 +153,7 @@ function mainHarness(options: HarnessOptions = {}) {
+       if (id === './profile-store.cjs') return { createProfileStore: () => ({ persistence: 'configuration', load: () => null, save() {} }) };
+       if (id === './model-network.cjs') return require('../desktop/model-network.cjs');
+       if (id === './request-log.cjs') return { createRequestLog: () => ({ write() {} }) };
++      if (id === './local-ollama.cjs') return { startLocalOllama: async () => ({ started: false, stop() {} }) };
+       if (id === './backup-store.cjs') return { createBackupStore: () => ({ list: async () => [], read: async () => '', write: async () => ({}) }) };
+       if (id === './desktop-bridge.cjs') return require('../desktop/desktop-bridge.cjs');
+       if (id === './package.json') return { buildId: 'test-build' };
+diff --git a/outputs/client/tests/local-ollama.test.ts b/outputs/client/tests/local-ollama.test.ts
+new file mode 100644
+index 0000000..f8e95e5
+--- /dev/null
++++ b/outputs/client/tests/local-ollama.test.ts
+@@ -0,0 +1,77 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
++import { fileURLToPath } from 'node:url';
++import { join } from 'node:path';
++import { createRequire } from 'node:module';
++
++const require = createRequire(import.meta.url);
++const { findConfig, loadConfig, startLocalOllama } = require('../desktop/local-ollama.cjs');
++
++function layout(config?: object) {
++  const root = fileURLToPath(new URL('../../../work/local-ollama-tests/', import.meta.url));
++  mkdirSync(root, { recursive: true });
++  const base = mkdtempSync(join(root, 'reader-'));
++  const appDir = join(base, 'apps', 'reader');
++  mkdirSync(appDir, { recursive: true });
++  mkdirSync(join(base, 'apps', 'ollama'), { recursive: true });
++  writeFileSync(join(base, 'apps', 'ollama', 'ollama.exe'), '');
++  if (config) {
++    mkdirSync(join(base, 'config'));
++    writeFileSync(join(base, 'config', 'ollama.json'), JSON.stringify(config));
++  }
++  return { base, appDir, close: () => rmSync(base, { recursive: true, force: true }) };
++}
++const sample = { executable: '../apps/ollama/ollama.exe', modelsDir: '../models', host: 'http://127.0.0.1:11434', env: { OLLAMA_NO_CLOUD: '1' } };
++
++test('the config is found by walking up from the reader folder and resolves relative paths', () => {
++  const dir = layout(sample);
++  try {
++    const path = findConfig(dir.appDir);
++    assert.equal(path, join(dir.base, 'config', 'ollama.json'));
++    const config = loadConfig(path);
++    assert.equal(config.executable, join(dir.base, 'apps', 'ollama', 'ollama.exe'));
++    assert.equal(config.modelsDir, join(dir.base, 'models'));
++    assert.equal(config.host, 'http://127.0.0.1:11434');
++  } finally { dir.close(); }
++});
++
++test('remote hosts and malformed environment entries are rejected', () => {
++  const dir = layout({ ...sample, host: 'http://192.168.1.5:11434' });
++  try { assert.throws(() => loadConfig(findConfig(dir.appDir)), /loopback/); } finally { dir.close(); }
++  const bad = layout({ ...sample, env: { 'bad key': 'x' } });
++  try { assert.throws(() => loadConfig(findConfig(bad.appDir)), /environment/); } finally { bad.close(); }
++});
++
++test('without a config, or with a server already running, nothing is spawned', async () => {
++  const spawned: string[] = [];
++  const spawnProcess = (file: string) => { spawned.push(file); return { pid: 1, exitCode: null, killed: false, on() {} }; };
++  const none = layout();
++  try {
++    const controller = await startLocalOllama({ startDir: none.appDir, spawnProcess, probe: async () => false });
++    assert.equal(controller.started, false);
++  } finally { none.close(); }
++  const running = layout(sample);
++  try {
++    const controller = await startLocalOllama({ startDir: running.appDir, spawnProcess, probe: async () => true });
++    assert.equal(controller.started, false);
++  } finally { running.close(); }
++  assert.deepEqual(spawned, []);
++});
++
++test('a server it starts gets the configured environment and is stopped as a process tree', async () => {
++  const calls: { file: string; args: string[]; env?: Record<string, string> }[] = [];
++  const spawnProcess = (file: string, args: string[], options: { env?: Record<string, string> }) => { calls.push({ file, args, env: options.env }); return { pid: 4242, exitCode: null, killed: false, on() {}, kill() {} }; };
++  const dir = layout(sample);
++  try {
++    const controller = await startLocalOllama({ startDir: dir.appDir, spawnProcess, probe: async () => false });
++    assert.equal(controller.started, true);
++    assert.equal(calls[0].file, join(dir.base, 'apps', 'ollama', 'ollama.exe'));
++    assert.deepEqual(calls[0].args, ['serve']);
++    assert.equal(calls[0].env?.OLLAMA_MODELS, join(dir.base, 'models'));
++    assert.equal(calls[0].env?.OLLAMA_NO_CLOUD, '1');
++    assert.equal(calls[0].env?.OLLAMA_HOST, 'http://127.0.0.1:11434');
++    controller.stop();
++    if (process.platform === 'win32') assert.deepEqual(calls[1].args, ['/PID', '4242', '/T', '/F']);
++  } finally { dir.close(); }
++});
+-- 
+2.56.0.windows.4
+

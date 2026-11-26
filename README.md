@@ -6,10 +6,10 @@
 
 | 要做什麼 | 怎麼做 |
 |---|---|
-| 讀論文、問問題 | 雙擊 `啟動.cmd`（先背景啟動 Ollama，再開 Eatastar） |
-| 整份 PDF 翻成中文 | 把 PDF 拖到 `翻譯.cmd` 上；輸出在 `papers\translated\`（`-mono` 只有譯文、`-dual` 雙語對照） |
+| 讀論文、問問題 | 雙擊 `start.cmd`（或直接開 `apps\eatastar-0.1.45\AI-Embedded-Paper-PDF-Reader.exe`）。Eatastar 會自己在背景啟動 Ollama，關閉 Eatastar 時一併停止、釋放 VRAM |
+| 整份 PDF 翻成中文 | 把 PDF 拖到 `translate.cmd` 上；輸出在 `papers\translated\`（`-mono` 只有譯文、`-dual` 雙語對照） |
 | 只翻部分頁 / 換模型 | `powershell -ExecutionPolicy Bypass -File scripts\translate.ps1 paper.pdf -Pages 1-3 -Model qwen3.5:9b` |
-| 釋放 VRAM | 先關 Eatastar 視窗，再雙擊 `停止.cmd` |
+| 釋放 VRAM | 關閉 Eatastar 即可；只用過翻譯、或 Ollama 殘留時，雙擊 `stop.cmd` |
 | 問公式 | 在 Eatastar 截圖公式再問（qwen3.5 能看圖），不要選字 |
 
 Eatastar 已內建兩組本機 Ollama 連線（首頁「AI / API 連線」下拉選單），不需手動設定，介面預設繁體中文：
@@ -25,7 +25,7 @@ Eatastar 已內建兩組本機 Ollama 連線（首頁「AI / API 連線」下拉
 |---|---|---|
 | `qwen3.5-9b-nothink` | **Eatastar 日常問答（預設）**：不思考，直接回答 | 一句話約 2 秒；生成 34 token/s |
 | `qwen3.5:9b` | 難題：推導公式、比較方法。會先思考再回答 | 一句話約 45–80 秒 |
-| `qwen3.5:4b` | `翻譯.cmd` 預設（已在 pdf2zh 端關閉思考） | 生成 68 token/s；2 頁約 30 秒 |
+| `qwen3.5:4b` | `translate.cmd` 預設（已在 pdf2zh 端關閉思考） | 生成 68 token/s；2 頁約 30 秒 |
 
 `-nothink` 是 `ollama cp` 建立的別名，和原模型共用同一份權重，不佔額外空間。
 「名稱含 nothink 就關閉思考」是本機對 Eatastar 原始碼的修改（見下方「本機修改」）。
@@ -63,7 +63,7 @@ Eatastar 已內建兩組本機 Ollama 連線（首頁「AI / API 連線」下拉
 | repo | branch | 修改內容 |
 |---|---|---|
 | `src\pdfmathtranslate` | `local/ollama-no-think` | `pdf2zh/translator.py`：Ollama 請求加 `think=False`。沒有這個修改，qwen3.5 每段都會先思考數千 token，2 頁卡 15 分鐘以上 |
-| `src\eatastar` | `local/ollama-nothink-alias` | ① `desktop/model-network.cjs`：模型名稱含 `nothink` 時，請求加 `reasoning_effort: "none"`<br>② 介面預設繁體中文；回答與劃詞翻譯 prompt 加上台灣用語<br>③ `desktop/profile-store.cjs`：沒有存過設定時，預設帶入兩組本機 Ollama 連線<br>④ 繁中介面「這里／那里」改為「這裡／那裡」 |
+| `src\eatastar` | `local/ollama-nothink-alias` | ① `desktop/model-network.cjs`：模型名稱含 `nothink` 時，請求加 `reasoning_effort: "none"`<br>② 介面預設繁體中文；回答與劃詞翻譯 prompt 加上台灣用語<br>③ `desktop/profile-store.cjs`：沒有存過設定時，預設帶入兩組本機 Ollama 連線<br>④ 繁中介面「這里／那里」改為「這裡／那裡」<br>⑤ `desktop/local-ollama.cjs`：開啟時依 `config\ollama.json` 在背景啟動 Ollama，關閉時停止 |
 
 ## 版本控制（git）
 
@@ -82,7 +82,8 @@ Eatastar 已內建兩組本機 Ollama 連線（首頁「AI / API 連線」下拉
 - 專用 VRAM 8 GB，Ollama 偵測到可用約 6.9 GB。`qwen3.5:9b` 配 16k context 時是 **85% GPU / 15% CPU**；`4b` 是 100% GPU。
 - 工作管理員的「共用 GPU 記憶體」是系統 RAM 透過 PCIe 借給 GPU 用，頻寬遠低於 VRAM。Ollama 自己會把放不下的層交給 CPU 跑，這比讓 GPU 經 PCIe 讀共用記憶體快，所以不必刻意使用共用記憶體。
 - 建議在 NVIDIA 控制面板 → 管理 3D 設定 → 程式設定 → 加入 `apps\ollama\ollama.exe` →「CUDA - 系統記憶體後援原則」設為「偏好無系統記憶體後援」，避免 VRAM 被其他程式佔走時，驅動程式偷偷把模型搬到共用記憶體而突然變慢。
-- `scripts\env.ps1` 已開啟 flash attention 與 `q8_0` KV cache，讓 KV cache 少佔一半 VRAM。
+- Ollama 設定集中在 `config\ollama.json`（執行檔、模型位置、context 長度、flash attention、`q8_0` KV cache、停用雲端模型）。Eatastar 自動啟動 Ollama 與 `scripts\env.ps1` 讀的是同一份。`q8_0` KV cache 讓 KV cache 少佔一半 VRAM。
+- Eatastar 啟動時若 Ollama 已在執行（例如正在翻譯），會直接沿用，關閉 Eatastar 時也不會停掉它。
 
 ## 升級
 
@@ -107,11 +108,12 @@ Eatastar 已內建兩組本機 Ollama 連線（首頁「AI / API 連線」下拉
 | `papers\` | `inbox\` 待讀、`translated\` 譯文 |
 | `toolchain\` | pnpm store、corepack、Electron / uv cache、Python 3.12 |
 | `downloads\ollama\` | Ollama 官方 zip 與 SHA256（回退用） |
+| `config\` | `ollama.json`：Ollama 設定（Eatastar 與腳本共用） |
 | `scripts\` | 啟動、翻譯、停止、`env.ps1`、`build-env.ps1`、翻譯 prompt |
 | `logs\` | Ollama log、翻譯測試 log |
 
 ## 移除
 
-1. 關閉 Eatastar，執行 `停止.cmd`。
+1. 關閉 Eatastar，執行 `stop.cmd`。
 2. 刪除上表 4 個 junction（只刪連結，不會刪到 `data\`）。
 3. 刪除整個 `D:\AI-PaperReader`。
