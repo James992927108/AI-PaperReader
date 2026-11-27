@@ -20,6 +20,7 @@ branch:   $branch
 
 # 重新套用：
 #   git clone $url
+#   git -C <repo> remote set-url --push origin DISABLED-no-push   # 本機修改不推到上游
 #   git -C <repo> checkout -b $branch $base
 #   git -C <repo> am patches\$($repo.Name)\*.patch
 "@ | Set-Content -Encoding utf8 "$out\BASE.txt"

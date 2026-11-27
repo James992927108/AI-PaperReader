@@ -4,5 +4,6 @@ branch:   local/ollama-no-think
 
 # 重新套用：
 #   git clone https://github.com/PDFMathTranslate/PDFMathTranslate.git
+#   git -C <repo> remote set-url --push origin DISABLED-no-push   # 本機修改不推到上游
 #   git -C <repo> checkout -b local/ollama-no-think 2648e4d3d002f3116f4171da839c4295e05608eb
 #   git -C <repo> am patches\pdfmathtranslate\*.patch

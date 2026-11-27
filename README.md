@@ -105,6 +105,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build-eatastar.ps1 -Bump minor 
 
 `patches\<repo>\BASE.txt` 記錄上游網址、基準 commit 與重新套用（`git am`）的方法。
 
+**不會推到遠端：** 本資料夾沒有 remote；`src\eatastar`、`src\pdfmathtranslate` 的 `origin` 只保留 fetch（用來更新上游），push 網址設成 `DISABLED-no-push`，`git push` 一定失敗。重新 clone 後要再執行一次 `git -C <repo> remote set-url --push origin DISABLED-no-push`（`BASE.txt` 的步驟裡有）。要確認：`git -C src\eatastar remote -v`。
+
 ## GPU 與共用 GPU 記憶體
 
 - 專用 VRAM 8 GB，Ollama 偵測到可用約 6.9 GB。9B 模型加了 `num_gpu 99`，配 64k context 時 **100% GPU**：模型 6.4 GiB，VRAM 只剩約 360 MB。`4b` 是 100% GPU。
