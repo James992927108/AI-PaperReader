@@ -1,7 +1,8 @@
 ﻿# 腳本的測試：powershell -ExecutionPolicy Bypass -File scripts\tests\test-scripts.ps1
 # 用暫存資料夾與暫存 git repo，不碰專案資料。任何一項失敗就以 exit 1 結束。
+param([string]$Lib = "$PSScriptRoot\..\share-lib.ps1")
 $ErrorActionPreference = 'Stop'
-. "$PSScriptRoot\..\share-lib.ps1"
+. $Lib
 
 $failed = 0
 function Test-Case([string]$name, [scriptblock]$body) {
@@ -45,7 +46,8 @@ Test-Case 'num_gpu is removed from model params, including models behind a manif
 Test-Case 'the packaged Python is the real folder behind the venv home' {
     $dir = New-TempDir
     try {
-        New-Item -ItemType Directory "$dir\cpython-3.12.16", "$dir\venv" | Out-Null
+        # Two installed versions; the venv was built on the newer one.
+        New-Item -ItemType Directory "$dir\cpython-3.12.11", "$dir\cpython-3.12.16", "$dir\venv" | Out-Null
         cmd /c mklink /J "$dir\cpython-3.12" "$dir\cpython-3.12.16" | Out-Null
         [IO.File]::WriteAllText("$dir\venv\pyvenv.cfg", "home = $dir\cpython-3.12`r`nversion_info = 3.12`r`n")
         Assert-Equal "$dir\cpython-3.12.16" (Get-VenvPythonHome "$dir\venv").FullName 'Python 位置'
