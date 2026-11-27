@@ -148,4 +148,4 @@ powershell -ExecutionPolicy Bypass -File scripts\build-eatastar.ps1 -Bump minor 
 
 1. 關閉 Eatastar，執行 `stop.cmd`。
 2. 刪除上表 4 個 junction（只刪連結，不會刪到 `data\`）。
-3. 刪除整個 `D:\AI-PaperReader`。
+3. 刪除整個專案資料夾（`D:\Anthony-Personal\AI-PaperReader`）。

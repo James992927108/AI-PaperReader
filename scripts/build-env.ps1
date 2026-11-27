@@ -1,4 +1,4 @@
-﻿# 重新建置 Eatastar / pdf2zh 前先執行：. D:\AI-PaperReader\scripts\build-env.ps1
+﻿# 重新建置 Eatastar / pdf2zh 前先在專案根目錄執行：. .\scripts\build-env.ps1
 # 讓所有工具鏈的下載與快取都留在 toolchain\，不散落到 D:\ 根目錄或 C 槽。
 $tc = Join-Path (Split-Path -Parent $PSScriptRoot) 'toolchain'
 

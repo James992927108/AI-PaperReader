@@ -14,6 +14,17 @@
 - [ ] **M8** server 計數在極端錯誤下可能漏減，背景翻譯會一直停著 — `server/app.mjs` 的 `reportActivity(1)` 移進 `try`
 - [ ] **M9** worker 遇到格式錯誤的請求時有很小的記憶體洩漏 — `scripts/pdf2zh-worker.py` invalid request 時也要 pop `_events`
 
+## 打包分享給同事
+
+目標：同事（筆電大多有 NVIDIA GPU）解壓縮就能用，不用安裝、不用設定。整包約 12 GB（`apps` 約 3.4 GB，不含 `eatastar-prev`；`models` 9.2 GB，已量化，壓縮後幾乎不會變小）。
+
+- [ ] **翻譯換路徑會壞**：`apps\pdf2zh` 的 venv（`pyvenv.cfg`、`pdf2zh.exe` launcher）寫死了 `D:\Anthony-Personal\...\toolchain\uv-python` 的絕對路徑，要改成跟著資料夾走
+- [ ] **VRAM 不夠會載入失敗**：分享版的 9B 模型拿掉 `num_gpu 99`，交給 Ollama 自動分配，讓 VRAM 小或沒有 NVIDIA 的筆電也能跑
+- [ ] **不帶個人資料**：排除 `data\`、`logs\`、`papers\`、`downloads\`、`toolchain\`（只留執行要用的 Python）、`src\`、`apps\eatastar-prev`
+- [ ] **資料寫在包內**：同事那邊沒有 junction，改成啟動時讓 Eatastar／pdf2zh 把資料寫進解壓縮後的資料夾
+- [ ] 做成可重跑的 script（例如 `scripts\pack-share.ps1`）
+- [ ] 待決定：同事要不要跟著更新？要的話拆成「程式包（常更新）」和「模型包（幾乎不變）」，否則做成一包
+
 ## 測試架構
 
 - [ ] 設計 Vitest（純函式）與 Playwright（Electron E2E）測試；E2E 用 `MARGIN_USER_DATA` 指定獨立資料夾，先補「原文｜譯文切換後停在同一頁」等只能實際操作驗證的行為
