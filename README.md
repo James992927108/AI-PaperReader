@@ -117,7 +117,7 @@ powershell -ExecutionPolicy Bypass -File scripts\pack-share.ps1   # 輸出到 do
 
 | 檔案 | 內容 | 大小 |
 |---|---|---|
-| `AI-PaperReader-program-vX.Y.Z.zip` | Eatastar、Ollama、Python（含 pdf2zh）、設定與腳本 | 約 1.5 GB |
+| `AI-PaperReader-program-vX.Y.Z.zip` | Eatastar、Ollama、Python（含 pdf2zh）、設定與腳本 | 約 2.1 GB |
 | `AI-PaperReader-models-vX.Y.Z.zip` | Ollama 模型（更新程式時不用重新下載） | 約 9 GB |
 
 - 不含個人資料：`data`、`logs`、`papers`、`downloads`、`src`、`apps\eatastar-prev` 都不打包；打包完會掃描內容，出現作者帳號、公司或本機路徑字樣就停止。
