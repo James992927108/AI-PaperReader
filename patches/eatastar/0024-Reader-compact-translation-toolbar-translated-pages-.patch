@@ -1,0 +1,493 @@
+From ae9ae9a7cc8e60fb5a64dfd93232033a05d4b7c6 Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 13:41:12 +0800
+Subject: [PATCH] Reader: compact translation toolbar, translated pages follow
+ the palette, chat text size
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Toolbar keeps only 原文｜譯文 with a state dot (grey queued, pulsing translating,
+  red failed/stopped). State text, retry, 背景預先翻譯 and 劃詞翻譯 move to a
+  翻譯 section in reading settings.
+- Translated pages are recolored with the reader palette like original pages;
+  empty slots use the same paper and ink.
+- Settings: 對話字體大小 85%–150%, remembered.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/src/App.tsx                    |  6 ++-
+ .../src/components/AppSettingsDialog.tsx      | 10 +++-
+ .../client/src/components/DocumentReader.tsx  |  2 +-
+ .../src/components/PageTranslationSwitch.tsx  | 22 +++++---
+ .../client/src/components/ReaderToolbar.tsx   |  7 ++-
+ .../client/src/components/TranslatedPage.tsx  | 45 +++++++++++++---
+ outputs/client/src/domain/chat-font.ts        | 24 +++++++++
+ outputs/client/src/i18n/messages.ts           |  3 ++
+ outputs/client/src/i18n/traditional.ts        |  3 ++
+ outputs/client/src/styles.css                 | 22 ++++++--
+ outputs/client/tests/chat-font.test.ts        | 34 ++++++++++++
+ .../tests/page-translation-reader.test.ts     | 52 +++++++++++--------
+ 12 files changed, 184 insertions(+), 46 deletions(-)
+ create mode 100644 outputs/client/src/domain/chat-font.ts
+ create mode 100644 outputs/client/tests/chat-font.test.ts
+
+diff --git a/outputs/client/src/App.tsx b/outputs/client/src/App.tsx
+index b8bcfa2..822fbb9 100644
+--- a/outputs/client/src/App.tsx
++++ b/outputs/client/src/App.tsx
+@@ -12,6 +12,7 @@ import { deleteProfile, getSettings, saveProfile, selectProfile, streamReply } f
+ import { AnnotatedAnswer } from './components/AnnotatedAnswer';
+ import { SettingsDialog } from './components/SettingsDialog';
+ import { AppSettingsDialog } from './components/AppSettingsDialog';
++import { loadChatFontScale, saveChatFontScale } from './domain/chat-font';
+ import { useWorkspace } from './hooks/useWorkspace';
+ import { useChatPosition } from './hooks/useChatPosition';
+ import { pruneChatPositions } from './adapters/chat-position';
+@@ -85,6 +86,9 @@ export default function App() {
+   const changeContextMode = (value: DocumentContextMode) => { setContextMode(value); if (!saveDocumentContextMode(value)) notify('资料范围设置仅在本次有效。'); };
+   const [settingsOpen, setSettingsOpen] = useState(false);
+   const [appSettingsOpen, setAppSettingsOpen] = useState(false);
++  // Local patch: adjustable chat font size (styles.css scales chat text by --chat-font-scale).
++  const [chatFontScale, setChatFontScale] = useState(loadChatFontScale);
++  useEffect(() => { document.documentElement.style.setProperty('--chat-font-scale', String(chatFontScale)); saveChatFontScale(chatFontScale); }, [chatFontScale]);
+   const [settingsIntent, setSettingsIntent] = useState<'configure' | 'discover'>('configure');
+   const closeSettings = () => { setSettingsOpen(false); setSettingsIntent('configure'); };
+   const [sidebarOpen, setSidebarOpen] = useState(false);
+@@ -610,7 +614,7 @@ export default function App() {
+     {fileProgress && <div className="file-open-progress" role="status"><span>{fileProgress.total ? t("正在提取文字：{0} / {1}", [fileProgress.page, fileProgress.total]) : t("正在读取本地文件…")}</span><progress max={fileProgress.total || 1} value={fileProgress.page} /><button type="button" onClick={() => fileController.current?.abort()}>{t("取消打开")}</button></div>}
+     {notice && <div role="status" className="toast">{t(notice)}{notice === "已删除批注与高亮，可撤销。" && latestDeleted && <button className="undo-toast" onClick={undoDelete}>{t("撤销")}</button>}<button className="icon-button" aria-label={t("关闭提示")} onClick={() => setNotice('')}><X size={15} /></button></div>}
+     {saveStatus.startsWith("保存失败") && <div className="save-failure" role="alert">{t(saveStatus)}<button onClick={() => void downloadBackup()}>{t("导出备份")}</button></div>}
+-    {appSettingsOpen && <AppSettingsDialog onClose={() => setAppSettingsOpen(false)} onModels={() => { setAppSettingsOpen(false); setSettingsIntent('configure'); setSettingsOpen(true); }} />}
++    {appSettingsOpen && <AppSettingsDialog chatFontScale={chatFontScale} onChatFontScale={setChatFontScale} onClose={() => setAppSettingsOpen(false)} onModels={() => { setAppSettingsOpen(false); setSettingsIntent('configure'); setSettingsOpen(true); }} />}
+     {settingsOpen && <SettingsDialog settings={settings} initialIntent={settingsIntent} onClose={closeSettings} onSaveProfile={storeProfile} onDeleteProfile={removeProfile} onSelectProfile={chooseModel} />}
+     {recoveryDialog}
+     {trashOpen && <TrashDialog workspace={workspace} busy={fileBusy || mainBusyId !== null || annotationRequests.current.size > 0} onClose={() => setTrashOpen(false)} onPurge={purgeTrash} onRestore={restoreTrash} />}
+diff --git a/outputs/client/src/components/AppSettingsDialog.tsx b/outputs/client/src/components/AppSettingsDialog.tsx
+index 73f71c1..bed213f 100644
+--- a/outputs/client/src/components/AppSettingsDialog.tsx
++++ b/outputs/client/src/components/AppSettingsDialog.tsx
+@@ -1,16 +1,22 @@
+ import { useEffect, useRef } from 'react';
+-import { ChevronRight, Settings, X } from 'lucide-react';
++import { ChevronRight, Minus, Plus, Settings, X } from 'lucide-react';
++import { CHAT_FONT_SCALES, stepChatFontScale } from '../domain/chat-font';
+ import { t } from '../i18n/locale';
+ import { useLocale } from '../i18n/react';
+ import { LanguageSelector } from './LanguageSelector';
+ 
+-export function AppSettingsDialog({ onClose, onModels }: { onClose: () => void; onModels: () => void }) {
++export function AppSettingsDialog({ onClose, onModels, chatFontScale = 1, onChatFontScale }: { onClose: () => void; onModels: () => void; chatFontScale?: number; onChatFontScale?: (scale: number) => void }) {
+   useLocale();
+   const dialog = useRef<HTMLDialogElement>(null);
+   useEffect(() => { dialog.current?.showModal(); }, []);
+   return <dialog ref={dialog} className="settings-dialog app-settings-dialog" aria-labelledby="app-settings-title" onCancel={onClose}>
+     <header className="dialog-header"><div><h2 id="app-settings-title">{t('设置')}</h2><p className="profile-dialog-intro">{t('调整界面语言，管理模型连接。')}</p></div><button type="button" className="icon-button" aria-label={t('关闭设置')} onClick={onClose}><X size={20} /></button></header>
+     <div className="app-preferences"><span>{t('界面语言')}</span><LanguageSelector /></div>
++    {onChatFontScale && <div className="app-preferences chat-font-setting"><span>{t('对话字体大小')}</span><div className="document-zoom-controls">
++      <button type="button" className="document-icon-button" aria-label={t('缩小对话字体')} disabled={chatFontScale <= CHAT_FONT_SCALES[0]} onClick={() => onChatFontScale(stepChatFontScale(chatFontScale, -1))}><Minus size={16} /></button>
++      <output aria-live="polite">{Math.round(chatFontScale * 100)}%</output>
++      <button type="button" className="document-icon-button" aria-label={t('放大对话字体')} disabled={chatFontScale >= CHAT_FONT_SCALES[CHAT_FONT_SCALES.length - 1]} onClick={() => onChatFontScale(stepChatFontScale(chatFontScale, 1))}><Plus size={16} /></button>
++    </div></div>}
+     <p className="field-help language-scope">{t('AI 默认回答和翻译目标跟随界面语言；自定义语言优先，已有内容不会被改写。')}</p>
+     <section className="app-shortcuts" aria-label={t('快捷键')}><h3>{t('快捷键')}</h3><div><span>{t('框选图片')}</span><kbd>Ctrl+Alt+A</kbd></div><p className="field-help">{t('在 PDF 原排版中开启框选，再按一次或按 Esc 取消。')}</p></section>
+     <button type="button" className="app-model-settings" onClick={onModels}><Settings size={17} /><span>{t('模型与 API 连接')}</span><ChevronRight size={17} /></button>
+diff --git a/outputs/client/src/components/DocumentReader.tsx b/outputs/client/src/components/DocumentReader.tsx
+index 4d8d345..04a03a6 100644
+--- a/outputs/client/src/components/DocumentReader.tsx
++++ b/outputs/client/src/components/DocumentReader.tsx
+@@ -405,7 +405,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+   const renderPage = (index: number) => <PdfAnnotatedPage {...annotationProps} figureSelecting={figureSelecting} onSelectFigure={onFigureAsk ? rect => selectFigure(index, rect) : undefined} readerStyle={palette} annotations={annotationsByPage.get(index) || []} messageId={source.pages[index].messageId} version={version(index)} pdf={pdf!} pageNumber={source.pages[index].pageNumber} availableWidth={availableWidth} zoom={zoom} appearance={appearance} compareOriginal={compareOriginal} onPageReady={() => ready(index)} queue={queue} scrollViewport={viewportRef} retainRaster={!continuous || nearPages.has(index) || forcedPage === index} maxPixels={pdfBasePixelLimit(nearPages.size + Number(forcedPage !== null && !nearPages.has(forcedPage)), continuous)} search={search?.pageIndex === index ? search : null} onSearchLocated={locateSearch} onPdfLink={link => void followPdfLink(link)} />;
+   const showTranslated = Boolean(translated && ptHash && pageTranslation);
+   const renderSlot = (index: number, size: { width: number; height?: number }) => showTranslated
+-    ? <TranslatedSlotPage hash={ptHash!} page={index} state={pageStatus(ptStatus, index)} width={size.width} height={size.height} read={readTranslated} />
++    ? <TranslatedSlotPage hash={ptHash!} page={index} state={pageStatus(ptStatus, index)} width={size.width} height={size.height} read={readTranslated} appearance={appearance} compareOriginal={compareOriginal} />
+     : renderPage(index);
+   const commitPage = () => {
+     if (!/^\d+$/u.test(pageInput)) { setPageInput(String(position.current.pageIndex + 1)); return; }
+diff --git a/outputs/client/src/components/PageTranslationSwitch.tsx b/outputs/client/src/components/PageTranslationSwitch.tsx
+index 2ae0a45..ac808e5 100644
+--- a/outputs/client/src/components/PageTranslationSwitch.tsx
++++ b/outputs/client/src/components/PageTranslationSwitch.tsx
+@@ -2,8 +2,10 @@ import { t } from '../i18n/locale';
+ import { useLocale } from '../i18n/react';
+ import type { PageState } from '../domain/page-translation';
+ 
+-// Local patch: 原文｜譯文 switch for rolling page translation. Kept free of stylesheet
+-// imports so it renders in tests; styles live in styles.css.
++// Local patch: rolling page translation controls. Kept free of stylesheet imports so
++// they render in tests; styles live in styles.css.
++//   PageTranslationSwitch   toolbar: 原文｜譯文 plus a dot for the current page's state
++//   PageTranslationSettings reading settings: state text, retry, background choice
+ export interface PageTranslationControls {
+   active: boolean; status: PageState; background: boolean;
+   onToggle: () => void; onRetry: () => void; onBackground: (value: boolean) => void;
+@@ -17,14 +19,22 @@ export function PageTranslationSwitch({ translation }: { translation: PageTransl
+   useLocale();
+   const { active, status } = translation;
+   const note = NOTES[status];
+-  const showNote = note && (active || status === 'running' || status === 'stopped');
+   return <div className="page-translation-switch" data-testid="page-translation-switch">
+     <div className="document-view-switch" role="group" aria-label={t('原文与译文')}>
+       <button type="button" aria-pressed={!active} onClick={() => { if (active) translation.onToggle(); }}>{t('原文')}</button>
+       <button type="button" aria-pressed={active} onClick={() => { if (!active) translation.onToggle(); }}>{t('译文')}</button>
+     </div>
+-    {showNote && <span className="page-translation-note" role="status">{t(note)}</span>}
+-    {(status === 'failed' || status === 'stopped') && <button type="button" className="profile-text-button" onClick={translation.onRetry}>{t('重试')}</button>}
+-    <label className="page-translation-background" title={t('背景预先翻译')}><input type="checkbox" checked={translation.background} onChange={event => translation.onBackground(event.target.checked)} />{t('背景预先翻译')}</label>
++    {note && <span className="page-translation-dot" data-state={status} role="status" aria-label={t(note)} title={t(note)} />}
++  </div>;
++}
++
++export function PageTranslationSettings({ translation }: { translation: PageTranslationControls }) {
++  useLocale();
++  const { status } = translation;
++  const note = NOTES[status];
++  return <div className="reader-translation-settings">
++    <label className="reader-setting-row page-translation-background"><span>{t('背景预先翻译')}</span><input type="checkbox" checked={translation.background} onChange={event => translation.onBackground(event.target.checked)} /></label>
++    {note && <p className="reader-settings-help page-translation-note" role="status">{t(note)}
++      {(status === 'failed' || status === 'stopped') && <button type="button" className="profile-text-button" onClick={translation.onRetry}>{t('重试')}</button>}</p>}
+   </div>;
+ }
+diff --git a/outputs/client/src/components/ReaderToolbar.tsx b/outputs/client/src/components/ReaderToolbar.tsx
+index 2c80074..fd7c4a0 100644
+--- a/outputs/client/src/components/ReaderToolbar.tsx
++++ b/outputs/client/src/components/ReaderToolbar.tsx
+@@ -8,7 +8,7 @@ import { LanguageSelector } from './LanguageSelector';
+ import { ReaderAppearancePanel } from './ReaderAppearancePanel';
+ import type { DocumentContextMode } from '../domain/document-context';
+ import { TranslationButton } from './Translation';
+-import { PageTranslationSwitch, type PageTranslationControls } from './PageTranslationSwitch';
++import { PageTranslationSettings, PageTranslationSwitch, type PageTranslationControls } from './PageTranslationSwitch';
+ import { isEbookKind, type DocumentKind } from '../domain/types';
+ import type { EbookTypography } from '../domain/ebook';
+ 
+@@ -71,7 +71,6 @@ export function ReaderToolbar(props: Props) {
+       </div>
+       {(ebook || props.kind === 'pdf' && props.view === 'original') && <div className="document-zoom-controls reader-toolbar-zoom">{zoomControls}</div>}
+       {ebook && typography && onTypography && <button ref={typographyTrigger} type="button" className="document-tool-button reader-typography-trigger" aria-label={t('电子书排版')} title={t('电子书排版')} aria-expanded={panel === 'typography'} aria-controls={typographyId} onClick={() => setPanel(value => value === 'typography' ? null : 'typography')}><span aria-hidden="true" className="reader-typography-icon">Aa</span><span className="reader-typography-label">{t('排版')}</span></button>}
+-      <TranslationButton />
+       {props.translation && <PageTranslationSwitch translation={props.translation} />}
+       {props.kind === 'pdf' && props.view === 'original' && props.onToggleFigure && <button type="button" className="reader-figure-button" aria-pressed={props.figureSelecting} aria-label={t(props.figureSelecting ? '取消框选图片' : '框选图片提问')} aria-keyshortcuts="Control+Alt+A" title={`${t(props.figureSelecting ? '取消框选图片' : '框选整图，再圈出疑问')} · Ctrl+Alt+A`} onClick={props.onToggleFigure}><Crop size={15} /><span>{t(props.figureSelecting ? '取消框选' : '框选图片')}</span></button>}
+       <button ref={settingsTrigger} type="button" className="document-icon-button" aria-label={t("阅读设置")} title={t("阅读模式、配色与更多")} aria-controls={settingsId} aria-expanded={panel === 'reading'} onClick={() => setPanel(value => value === 'reading' ? null : 'reading')}><SlidersHorizontal size={18} /></button>
+@@ -95,6 +94,10 @@ export function ReaderToolbar(props: Props) {
+         <div className="reader-setting-row reader-settings-zoom"><span>{t("缩放")}</span><div className="document-zoom-controls">{zoomControls}</div></div>
+       </>}
+       {ebook && <div className="reader-setting-row reader-settings-zoom"><span>{t("整体缩放")}</span><div className="document-zoom-controls">{zoomControls}</div></div>}
++      <section className="reader-settings-section" aria-label={t('翻译')}><h4>{t('翻译')}</h4>
++        {props.translation && <PageTranslationSettings translation={props.translation} />}
++        <div className="reader-setting-row"><span>{t('划词翻译')}</span><TranslationButton /></div>
++      </section>
+       <div className="reader-setting-row"><span>{t("界面语言")}</span><LanguageSelector /></div>
+       <label className="reader-setting-row reader-context-setting"><span>{t("AI 资料范围")}</span><select aria-label={t("AI 资料范围")} value={props.contextMode} onChange={event => props.onContextMode(event.target.value as DocumentContextMode)}><option value="auto">{t("自动：小文件全文，大文件按需引用")}</option><option value="relevant">{t("按需引用")}</option><option value="full">{t("全文")}</option></select></label>
+       <p className="reader-settings-help" role="status">{props.relevantContext ? t("当前文件：按需引用，发送选段、所在页和相关片段；不发送全文。") : t("当前文件：全文，发送全部提取文字；扫描图片暂不识别。")}{t('批注不带聊天记录；失败重试保留本次问题和资料范围。')}</p>
+diff --git a/outputs/client/src/components/TranslatedPage.tsx b/outputs/client/src/components/TranslatedPage.tsx
+index 46e8b44..9f2f837 100644
+--- a/outputs/client/src/components/TranslatedPage.tsx
++++ b/outputs/client/src/components/TranslatedPage.tsx
+@@ -3,13 +3,32 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
+ import { loadPdfDocument } from '../adapters/documents';
+ import { t } from '../i18n/locale';
+ import type { PageState } from '../domain/page-translation';
++import type { ReaderAppearance } from '../domain/reader';
++import { paintPdfFrame } from '../adapters/pdf-frame';
+ 
+ // Local patch: rolling page translation. Read-only: no annotations, figure selection or
+ // quick translation are attached to translated pages.
+ 
+-/** One page of a pdf2zh batch file, drawn `width` CSS pixels wide (same size as the original page). */
+-export function TranslatedPage({ bytes, pageNumber, width }: { bytes: Uint8Array; pageNumber: number; width: number }) {
++/** Paper and ink the reader shows; `compareOriginal` or the original preset means black on white. */
++export function readerPaper(appearance: ReaderAppearance, compareOriginal: boolean) {
++  const original = compareOriginal || appearance.preset === 'original';
++  return { paper: original ? '#ffffff' : appearance.paper, ink: original ? '#000000' : appearance.ink };
++}
++
++/**
++ * One page of a pdf2zh batch file, drawn `width` CSS pixels wide (same size as the original
++ * page) and recolored with the reader palette exactly like original pages.
++ */
++export function TranslatedPage({ bytes, pageNumber, width, appearance, compareOriginal = false }: { bytes: Uint8Array; pageNumber: number; width: number; appearance?: ReaderAppearance; compareOriginal?: boolean }) {
+   const canvasRef = useRef<HTMLCanvasElement>(null);
++  const rasterRef = useRef<ImageData | null>(null);
++  const paint = () => {
++    const canvas = canvasRef.current, raster = rasterRef.current;
++    if (!canvas || !raster) return;
++    if (appearance) paintPdfFrame(canvas, raster, appearance, compareOriginal);
++    else { canvas.width = raster.width; canvas.height = raster.height; canvas.getContext('2d')!.putImageData(raster, 0, 0); }
++  };
++  const paintRef = useRef(paint); paintRef.current = paint;
+   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
+   const [error, setError] = useState(false);
+   useEffect(() => {
+@@ -28,13 +47,21 @@ export function TranslatedPage({ bytes, pageNumber, width }: { bytes: Uint8Array
+       const base = page.getViewport({ scale: 1 });
+       const density = window.devicePixelRatio || 1;
+       const viewport = page.getViewport({ scale: Math.max(100, width) / base.width * density });
+-      canvas.width = Math.floor(viewport.width); canvas.height = Math.floor(viewport.height);
++      // Render off screen, then recolor into the visible canvas, so the page never flashes white.
++      const scratch = document.createElement('canvas');
++      scratch.width = Math.floor(viewport.width); scratch.height = Math.floor(viewport.height);
++      const context = scratch.getContext('2d', { willReadFrequently: true })!;
+       canvas.style.width = `${Math.floor(viewport.width / density)}px`; canvas.style.height = `${Math.floor(viewport.height / density)}px`;
+-      task = page.render({ canvas, canvasContext: canvas.getContext('2d')!, viewport });
+-      return task.promise;
++      task = page.render({ canvas: scratch, canvasContext: context, viewport });
++      return task.promise.then(() => {
++        if (cancelled) return;
++        rasterRef.current = context.getImageData(0, 0, scratch.width, scratch.height);
++        paintRef.current();
++      });
+     }).catch(() => { if (!cancelled) setError(true); });
+     return () => { cancelled = true; task?.cancel(); };
+   }, [pdf, pageNumber, width]);
++  useEffect(() => { try { paintRef.current(); } catch { setError(true); } }, [appearance?.preset, appearance?.paper, appearance?.ink, appearance?.preserveColors, compareOriginal]);
+   if (error) return <div className="document-reader-empty" role="alert">{t('这一页翻译失败')}</div>;
+   return <div className="translated-page" data-testid="translated-page"><canvas ref={canvasRef} aria-label={t('译文')} /></div>;
+ }
+@@ -47,8 +74,9 @@ const SLOT_NOTES: Record<Exclude<PageState, 'done'>, string> = {
+  * A page slot in the translated view, exactly as large as the original page so continuous
+  * scrolling, page tracking and the 原文｜譯文 switch keep their positions.
+  */
+-export function TranslatedSlotPage({ hash, page, state, width, height, read }: {
++export function TranslatedSlotPage({ hash, page, state, width, height, read, appearance, compareOriginal = false }: {
+   hash: string; page: number; state: PageState; width: number; height?: number;
++  appearance?: ReaderAppearance; compareOriginal?: boolean;
+   read: (hash: string, page: number) => Promise<{ bytes: Uint8Array; pageNumber: number } | null>;
+ }) {
+   const [file, setFile] = useState<{ bytes: Uint8Array; pageNumber: number } | null>(null);
+@@ -60,8 +88,9 @@ export function TranslatedSlotPage({ hash, page, state, width, height, read }: {
+     void read(hash, page).then(result => { if (!cancelled) setFile(result); }).catch(() => {});
+     return () => { cancelled = true; };
+   }, [hash, page, done, read]);
+-  return <div className="translated-slot" data-testid="translated-slot" data-state={state} style={{ width, height }}>
+-    {file ? <TranslatedPage bytes={file.bytes} pageNumber={file.pageNumber} width={width} />
++  const colors = appearance ? readerPaper(appearance, compareOriginal) : null;
++  return <div className="translated-slot" data-testid="translated-slot" data-state={state} style={{ width, height, ...(colors && { background: colors.paper, color: colors.ink }) }}>
++    {file ? <TranslatedPage bytes={file.bytes} pageNumber={file.pageNumber} width={width} appearance={appearance} compareOriginal={compareOriginal} />
+       : !done && <p className="translated-slot-note" role="status">{t(SLOT_NOTES[state])}</p>}
+   </div>;
+ }
+diff --git a/outputs/client/src/domain/chat-font.ts b/outputs/client/src/domain/chat-font.ts
+new file mode 100644
+index 0000000..31b4ff7
+--- /dev/null
++++ b/outputs/client/src/domain/chat-font.ts
+@@ -0,0 +1,24 @@
++// Local patch: adjustable chat font size, remembered per installation.
++type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem'>;
++
++const KEY = 'learn:chat-font-scale';
++export const CHAT_FONT_SCALES = [0.85, 0.925, 1, 1.125, 1.25, 1.375, 1.5] as const;
++
++const browserStorage = (): Storage | undefined => (typeof localStorage === 'undefined' ? undefined : localStorage);
++
++export function loadChatFontScale(storage: Storage | undefined = browserStorage()): number {
++  try {
++    const value = Number(storage?.getItem(KEY));
++    return (CHAT_FONT_SCALES as readonly number[]).includes(value) ? value : 1;
++  } catch { return 1; }
++}
++
++export function saveChatFontScale(scale: number, storage: Storage | undefined = browserStorage()): boolean {
++  try { storage?.setItem(KEY, String(scale)); return Boolean(storage); } catch { return false; }
++}
++
++export function stepChatFontScale(scale: number, direction: 1 | -1): number {
++  const steps = CHAT_FONT_SCALES as readonly number[];
++  const index = Math.max(0, steps.indexOf(scale));
++  return steps[Math.min(steps.length - 1, Math.max(0, index + direction))];
++}
+diff --git a/outputs/client/src/i18n/messages.ts b/outputs/client/src/i18n/messages.ts
+index fb9d2c4..716c30f 100644
+--- a/outputs/client/src/i18n/messages.ts
++++ b/outputs/client/src/i18n/messages.ts
+@@ -204,6 +204,9 @@ export const english: Record<string, string> = {
+   "这一页翻译失败": "This page failed to translate",
+   "重试": "Retry",
+   "背景预先翻译": "Translate ahead in the background",
++  "对话字体大小": "Chat text size",
++  "缩小对话字体": "Smaller chat text",
++  "放大对话字体": "Larger chat text",
+   "已暂停自动翻译（翻译程序多次结束）": "Auto-translation paused (the translator stopped repeatedly)",
+   "自定义（已修改）": "Custom (edited)",
+   "学术论文（默认）": "Academic paper (default)",
+diff --git a/outputs/client/src/i18n/traditional.ts b/outputs/client/src/i18n/traditional.ts
+index ecf27b0..1f51197 100644
+--- a/outputs/client/src/i18n/traditional.ts
++++ b/outputs/client/src/i18n/traditional.ts
+@@ -204,6 +204,9 @@ export const traditional: Record<string, string> = {
+   "这一页翻译失败": "這一頁翻譯失敗",
+   "重试": "重試",
+   "背景预先翻译": "背景預先翻譯",
++  "对话字体大小": "對話字體大小",
++  "缩小对话字体": "縮小對話字體",
++  "放大对话字体": "放大對話字體",
+   "已暂停自动翻译（翻译程序多次结束）": "已暫停自動翻譯（翻譯程式多次結束）",
+   "自定义（已修改）": "自訂（已修改）",
+   "学术论文（默认）": "學術論文（預設）",
+diff --git a/outputs/client/src/styles.css b/outputs/client/src/styles.css
+index b05f8fe..4922d14 100644
+--- a/outputs/client/src/styles.css
++++ b/outputs/client/src/styles.css
+@@ -456,12 +456,24 @@ body.pane-resizing iframe, body.pane-resizing canvas { pointer-events: none; }
+ /* Local patch: rolling page translation (原文｜譯文). */
+ .page-translation-switch { display: flex; align-items: center; gap: 6px; flex: none; }
+ .page-translation-switch .document-view-switch button { padding: 3px 10px; }
+-.page-translation-note { font-size: 12px; opacity: .75; white-space: nowrap; }
+-.page-translation-background { display: flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; cursor: pointer; }
++.page-translation-switch { position: relative; }
++/* Page state dot on the 譯文 side: grey = queued, pulsing = translating, red = failed/stopped. */
++.page-translation-dot { position: absolute; top: 2px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--ls-muted); pointer-events: auto; }
++.page-translation-dot[data-state="running"] { background: var(--ls-accent); animation: soft-pulse 1.2s ease-in-out infinite; }
++.page-translation-dot[data-state="failed"], .page-translation-dot[data-state="stopped"] { background: #c0392b; }
++.reader-settings-section { border-top: 1px solid var(--ls-border); border-bottom: 1px solid var(--ls-border); margin: 6px 0; padding: 4px 0; }
++.reader-settings-section > h4 { margin: 6px 0 2px; font-size: 11px; font-weight: 600; color: var(--ls-muted); letter-spacing: .5px; }
++.page-translation-background input { margin: 0; cursor: pointer; }
++.page-translation-note { display: flex; align-items: center; gap: 8px; }
+ .page-translation-view { display: flex; justify-content: center; padding: 16px 0; min-width: fit-content; }
+ .translated-page { flex: none; }
+ .translated-page canvas { display: block; background: #fff; box-shadow: 0 1px 4px rgb(0 0 0 / .18); }
+-.translated-slot { position: relative; display: flex; align-items: flex-start; justify-content: center; background: #fff; overflow: hidden; }
+-.translated-slot[data-state]:not([data-state="done"]) { align-items: center; background: var(--reader-paper, #fff); outline: 1px dashed rgb(0 0 0 / .15); outline-offset: -1px; }
+-.translated-slot-note { margin: 0; font-size: 13px; opacity: .7; }
++/* Paper and ink come inline from the reader palette, like original pages. */
++.translated-slot { position: relative; display: flex; align-items: flex-start; justify-content: center; overflow: hidden; }
++.translated-slot[data-state]:not([data-state="done"]) { align-items: center; outline: 1px dashed color-mix(in srgb, currentColor 25%, transparent); outline-offset: -1px; }
++.translated-slot-note { margin: 0; font-size: 13px; opacity: .6; }
+ .translated-slot .translated-page canvas { box-shadow: none; }
++/* Local patch: adjustable chat font size (App settings → 對話字體大小). */
++.chat-viewport { font-size: calc(16px * var(--chat-font-scale, 1)); }
++.chat-viewport .user-message > div { font-size: calc(13px * var(--chat-font-scale, 1)); }
++.chat-font-setting output { min-width: 44px; text-align: center; font-size: 12px; }
+diff --git a/outputs/client/tests/chat-font.test.ts b/outputs/client/tests/chat-font.test.ts
+new file mode 100644
+index 0000000..629b2dc
+--- /dev/null
++++ b/outputs/client/tests/chat-font.test.ts
+@@ -0,0 +1,34 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { CHAT_FONT_SCALES, loadChatFontScale, saveChatFontScale, stepChatFontScale } from '../src/domain/chat-font';
++
++const memory = () => { const data = new Map<string, string>(); return { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => { data.set(k, v); } }; };
++
++test('chat font size defaults to 100% and is remembered', () => {
++  const storage = memory();
++  assert.equal(loadChatFontScale(storage), 1);
++  assert.equal(saveChatFontScale(1.25, storage), true);
++  assert.equal(loadChatFontScale(storage), 1.25);
++});
++
++test('chat font size only takes the offered steps', () => {
++  const storage = memory();
++  storage.setItem('learn:chat-font-scale', '7');
++  assert.equal(loadChatFontScale(storage), 1);
++  storage.setItem('learn:chat-font-scale', 'abc');
++  assert.equal(loadChatFontScale(storage), 1);
++  assert.deepEqual(CHAT_FONT_SCALES, [0.85, 0.925, 1, 1.125, 1.25, 1.375, 1.5]);
++});
++
++test('stepping stops at the smallest and largest size', () => {
++  assert.equal(stepChatFontScale(1, 1), 1.125);
++  assert.equal(stepChatFontScale(1, -1), 0.925);
++  assert.equal(stepChatFontScale(1.5, 1), 1.5);
++  assert.equal(stepChatFontScale(0.85, -1), 0.85);
++});
++
++test('a broken storage does not break the chat', () => {
++  const broken = { getItem: () => { throw new Error('denied'); }, setItem: () => { throw new Error('full'); } };
++  assert.equal(loadChatFontScale(broken), 1);
++  assert.equal(saveChatFontScale(1.25, broken), false);
++});
+diff --git a/outputs/client/tests/page-translation-reader.test.ts b/outputs/client/tests/page-translation-reader.test.ts
+index 712ff29..36b9008 100644
+--- a/outputs/client/tests/page-translation-reader.test.ts
++++ b/outputs/client/tests/page-translation-reader.test.ts
+@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
+ import { createElement } from 'react';
+ import { renderToStaticMarkup } from 'react-dom/server';
+ import { shouldAutoTranslate, documentHash, pageStatus, loadBackgroundTranslation, saveBackgroundTranslation } from '../src/domain/page-translation';
+-import { PageTranslationSwitch } from '../src/components/PageTranslationSwitch';
++import { PageTranslationSwitch, PageTranslationSettings } from '../src/components/PageTranslationSwitch';
+ 
+ test('mostly Chinese documents are not translated automatically', () => {
+   assert.equal(shouldAutoTranslate([{ text: '這是一份中文文件，內容全部都是中文。' }, { text: '第二頁也是中文。' }]), false);
+@@ -36,6 +36,8 @@ test('background translation is on by default and the choice is remembered', ()
+ 
+ function render(translation: any) { return renderToStaticMarkup(createElement(PageTranslationSwitch, { translation })); }
+ const noop = () => {};
++function settings(translation: any) { return renderToStaticMarkup(createElement(PageTranslationSettings, { translation })); }
++const controls = (status: string, extra: object = {}) => ({ active: true, status, background: true, onToggle: noop, onRetry: noop, onBackground: noop, ...extra });
+ 
+ test('the original | translation switch shows which side is active', () => {
+   const off = render({ active: false, status: 'running', background: true, onToggle: noop, onRetry: noop, onBackground: noop });
+@@ -46,20 +48,6 @@ test('the original | translation switch shows which side is active', () => {
+   assert.match(on, /aria-pressed="true"[^>]*>譯文</);
+ });
+ 
+-test('the switch shows the page state and offers a retry only for failed pages', () => {
+-  assert.match(render({ active: true, status: 'running', background: true, onToggle: noop, onRetry: noop, onBackground: noop }), /正在翻譯這一頁…/);
+-  assert.match(render({ active: true, status: 'queued', background: true, onToggle: noop, onRetry: noop, onBackground: noop }), /排隊翻譯中…/);
+-  const failed = render({ active: true, status: 'failed', background: true, onToggle: noop, onRetry: noop, onBackground: noop });
+-  assert.match(failed, /這一頁翻譯失敗/); assert.match(failed, />重試</);
+-  assert.doesNotMatch(render({ active: true, status: 'done', background: true, onToggle: noop, onRetry: noop, onBackground: noop }), />重試</);
+-  assert.match(render({ active: false, status: 'stopped', background: true, onToggle: noop, onRetry: noop, onBackground: noop }), /已暫停自動翻譯/);
+-});
+-
+-test('the background switch reflects the saved choice', () => {
+-  assert.match(render({ active: false, status: 'queued', background: true, onToggle: noop, onRetry: noop, onBackground: noop }), /type="checkbox"[^>]*checked/);
+-  assert.doesNotMatch(render({ active: false, status: 'queued', background: false, onToggle: noop, onRetry: noop, onBackground: noop }), /type="checkbox"[^>]*checked/);
+-});
+-
+ test('the translated page is not squeezed into the 250px original-page stage', async () => {
+   const { TranslatedPage } = await import('../src/components/TranslatedPage');
+   const markup = renderToStaticMarkup(createElement(TranslatedPage, { bytes: new Uint8Array(), pageNumber: 1, width: 500 }));
+@@ -67,12 +55,6 @@ test('the translated page is not squeezed into the 250px original-page stage', a
+   assert.doesNotMatch(markup, /document-page-stage/); // documents.css fixes that class to width: 250px
+ });
+ 
+-test('after the translator stopped, the current page can still be retried', () => {
+-  const stopped = render({ active: true, status: 'stopped', background: true, onToggle: noop, onRetry: noop, onBackground: noop });
+-  assert.match(stopped, /已暫停自動翻譯/);
+-  assert.match(stopped, />重試</);
+-});
+-
+ test('a translated page slot keeps the original page size and shows why it is empty', async () => {
+   const { TranslatedSlotPage } = await import('../src/components/TranslatedPage');
+   const slot = (state: string) => renderToStaticMarkup(createElement(TranslatedSlotPage, { hash: 'a'.repeat(64), page: 3, state, width: 612, height: 792, read: async () => null } as any));
+@@ -84,3 +66,31 @@ test('a translated page slot keeps the original page size and shows why it is em
+   assert.match(slot('failed'), /這一頁翻譯失敗/);
+   assert.doesNotMatch(slot('done'), /排隊翻譯中|正在翻譯這一頁/);
+ });
++
++test('the toolbar switch stays compact: page state is a dot, no checkbox or retry', () => {
++  const running = render(controls('running'));
++  assert.match(running, /class="page-translation-dot" data-state="running"[^>]*aria-label="正在翻譯這一頁…"/);
++  assert.doesNotMatch(running, /type="checkbox"/);
++  assert.doesNotMatch(render(controls('failed')), />重試</);
++  assert.match(render(controls('queued')), /data-state="queued"[^>]*aria-label="排隊翻譯中…"/);
++  assert.doesNotMatch(render(controls('done')), /aria-label="正在翻譯/);
++});
++
++test('reading settings hold the page state, retry and the background choice', () => {
++  const failed = settings(controls('failed'));
++  assert.match(failed, /這一頁翻譯失敗/); assert.match(failed, />重試</);
++  assert.match(settings(controls('stopped')), />重試</);
++  assert.doesNotMatch(settings(controls('done')), />重試</);
++  assert.match(settings(controls('queued')), /type="checkbox"[^>]*checked/);
++  assert.doesNotMatch(settings(controls('queued', { background: false })), /type="checkbox"[^>]*checked/);
++  assert.match(settings(controls('queued')), /背景預先翻譯/);
++});
++
++test('an empty translated slot uses the reader paper color, not white', async () => {
++  const { TranslatedSlotPage } = await import('../src/components/TranslatedPage');
++  const markup = renderToStaticMarkup(createElement(TranslatedSlotPage, { hash: 'a'.repeat(64), page: 0, state: 'queued', width: 600, height: 800, read: async () => null, appearance: { preset: 'sepia', paper: '#f4ecd8', ink: '#3b2f22', preserveColors: true }, compareOriginal: false } as any));
++  assert.match(markup, /background:#f4ecd8/);
++  assert.match(markup, /color:#3b2f22/);
++  const original = renderToStaticMarkup(createElement(TranslatedSlotPage, { hash: 'a'.repeat(64), page: 0, state: 'queued', width: 600, height: 800, read: async () => null, appearance: { preset: 'sepia', paper: '#f4ecd8', ink: '#3b2f22', preserveColors: true }, compareOriginal: true } as any));
++  assert.match(original, /background:#ffffff/);
++});
+-- 
+2.56.0.windows.4
+

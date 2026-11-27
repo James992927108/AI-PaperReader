@@ -5,6 +5,8 @@
 #   - 新功能或行為改變：-Bump minor；修 bug：-Bump patch；不改版號重建：-Bump none。
 #   - 上游版本另存在 package.json 的 upstreamVersion，畫面右上角顯示「v1.2.0 · 上游 0.1.45」。
 #   - buildId 為 YYYYMMDD.n（同一天第 n 次建置）。
+#   - 改版號時自動在 srceatastar 的 main commit「Release vX.Y.Z」並打 tag vX.Y.Z；
+#     上層 repo 的 tag 在 export-patches 並 commit 後手動打（見 CLAUDE.md）。
 #
 # 用法：powershell -ExecutionPolicy Bypass -File scripts\build-eatastar.ps1 -Bump minor -Note "左側欄可收合"
 param(
@@ -62,4 +64,11 @@ if ($Note) {
     $body = if (Test-Path $log) { (Get-Content $log -Raw -Encoding UTF8) -replace '^# [^\n]*\n+', '' } else { '' }
     [IO.File]::WriteAllText($log, "# Eatastar 本機版本紀錄`n`n$entry`n$body", (New-Object Text.UTF8Encoding($false)))
     "已寫入 CHANGELOG.md"
+}
+
+# 5. 改版號時：commit 版本號並打 tag
+if ($Bump -ne 'none') {
+    git -C "$Rootsrceatastar" commit -q -m "Release v$ver" -- outputs/client/package.json
+    git -C "$Rootsrceatastar" tag -a "v$ver" -m "Eatastar v$ver"
+    "已 commit 並打 tag v$ver（srceatastar）"
 }

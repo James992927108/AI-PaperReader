@@ -69,12 +69,12 @@ Ollama 估算 VRAM 偏保守，預設只把 33 層中的 31 層放上 GPU，剩�
 
 ## 本機修改（升級時要保留）
 
-兩個 repo 各有一個本機 branch，`git pull` 後要 `git rebase` 回去再重新建置：
+兩個 repo 的本機修改都直接 commit 在 `main`，更新上游用 `git pull --rebase`，再重新建置：
 
 | repo | branch | 修改內容 |
 |---|---|---|
-| `src\pdfmathtranslate` | `local/ollama-no-think` | `pdf2zh/translator.py`：Ollama 請求加 `think=False`。沒有這個修改，qwen3.5 每段都會先思考數千 token，2 頁卡 15 分鐘以上 |
-| `src\eatastar` | `local/ollama-nothink-alias` | ① `desktop/model-network.cjs`：模型名稱含 `nothink` 時，請求加 `reasoning_effort: "none"`<br>② 介面預設繁體中文；回答與劃詞翻譯 prompt 加上台灣用語<br>③ `desktop/profile-store.cjs`：沒有存過設定時，預設帶入兩組本機 Ollama 連線<br>④ 繁中介面「這里／那里」改為「這裡／那裡」<br>⑤ `desktop/local-ollama.cjs`：開啟時依 `config\ollama.json` 在背景啟動 Ollama，關閉時停止；Eatastar 開著時模型常駐（`OLLAMA_KEEP_ALIVE=-1`），關閉時釋放 VRAM；沿用已在執行的 Ollama 時，關閉會要求它卸載所有模型<br>⑥ 左側欄可收合（頂列左側按鈕或 Ctrl+B），狀態會記住<br>⑦ `src/domain/document-context.ts`：PDF 內容以估算 token 控制在 64k context 內（全文上限 40k token，超過改送相關段落 24k token）；問題與文件沒有共同字詞時改送各頁開頭概覽<br>⑧ 自訂版本號 v1.x（`package.json` 的 `upstreamVersion` 記上游版本）<br>⑨ `src/domain/split-layout.ts`、`src/components/SplitLayout.tsx`：聊天／文件分隔線與側邊欄可拖曳，「版面」選單有 3:7／4:6／5:5／6:4 與自動／左右／上下；各窗格有最小尺寸<br>⑩ `desktop/main.cjs`、`desktop/desktop-bridge.cjs`：結束對話框與選單跟隨介面語言（語言存在 `data\MarginChat\interface-locale.txt`，預設 zh-TW）；關閉時儲存未確認的原因寫入 `data\MarginChat\logs\startup.log`<br>⑪ 資安（v1.1.3）：`src/components/MathMarkdown.tsx` 模型回答不載入任何圖片，`desktop/main.cjs` CSP 拿掉 `img-src https:`，以防 prompt injection 透過圖片網址外洩內容；Electron 44.9.1、KaTeX 0.18.2（`pnpm-workspace.yaml` 加了 override）<br>⑫ 劃詞翻譯提示詞範本（`src/domain/translation.ts`）<br>⑬ 滾動式頁面翻譯（v1.4.0）：`desktop/page-translation*.cjs` 驅動上層 `scripts\pdf2zh-worker.py`（常駐，版面模型只載入一次），讀第 N 頁時背景翻第 N～N+4 頁（一次最多 3 頁，聊天回答中、視窗縮小時暫停）；工具列「原文｜譯文」切換（`src/components/PageTranslationSwitch.tsx`、`TranslatedPage.tsx`）。設定在 `config\pdf2zh.json`（刪掉這個檔就整個關閉）；譯文存在 `data\MarginChat\PageTranslations\`（不進備份，超過 2 GB 自動清最久沒開的） |
+| `src\pdfmathtranslate` | `main` | `pdf2zh/translator.py`：Ollama 請求加 `think=False`。沒有這個修改，qwen3.5 每段都會先思考數千 token，2 頁卡 15 分鐘以上 |
+| `src\eatastar` | `main` | ① `desktop/model-network.cjs`：模型名稱含 `nothink` 時，請求加 `reasoning_effort: "none"`<br>② 介面預設繁體中文；回答與劃詞翻譯 prompt 加上台灣用語<br>③ `desktop/profile-store.cjs`：沒有存過設定時，預設帶入兩組本機 Ollama 連線<br>④ 繁中介面「這里／那里」改為「這裡／那裡」<br>⑤ `desktop/local-ollama.cjs`：開啟時依 `config\ollama.json` 在背景啟動 Ollama，關閉時停止；Eatastar 開著時模型常駐（`OLLAMA_KEEP_ALIVE=-1`），關閉時釋放 VRAM；沿用已在執行的 Ollama 時，關閉會要求它卸載所有模型<br>⑥ 左側欄可收合（頂列左側按鈕或 Ctrl+B），狀態會記住<br>⑦ `src/domain/document-context.ts`：PDF 內容以估算 token 控制在 64k context 內（全文上限 40k token，超過改送相關段落 24k token）；問題與文件沒有共同字詞時改送各頁開頭概覽<br>⑧ 自訂版本號 v1.x（`package.json` 的 `upstreamVersion` 記上游版本）<br>⑨ `src/domain/split-layout.ts`、`src/components/SplitLayout.tsx`：聊天／文件分隔線與側邊欄可拖曳，「版面」選單有 3:7／4:6／5:5／6:4 與自動／左右／上下；各窗格有最小尺寸<br>⑩ `desktop/main.cjs`、`desktop/desktop-bridge.cjs`：結束對話框與選單跟隨介面語言（語言存在 `data\MarginChat\interface-locale.txt`，預設 zh-TW）；關閉時儲存未確認的原因寫入 `data\MarginChat\logs\startup.log`<br>⑪ 資安（v1.1.3）：`src/components/MathMarkdown.tsx` 模型回答不載入任何圖片，`desktop/main.cjs` CSP 拿掉 `img-src https:`，以防 prompt injection 透過圖片網址外洩內容；Electron 44.9.1、KaTeX 0.18.2（`pnpm-workspace.yaml` 加了 override）<br>⑫ 劃詞翻譯提示詞範本（`src/domain/translation.ts`）<br>⑬ 滾動式頁面翻譯（v1.4.0）：`desktop/page-translation*.cjs` 驅動上層 `scripts\pdf2zh-worker.py`（常駐，版面模型只載入一次），讀第 N 頁時背景翻第 N～N+4 頁（一次最多 3 頁，聊天回答中、視窗縮小時暫停）；工具列「原文｜譯文」切換（`src/components/PageTranslationSwitch.tsx`、`TranslatedPage.tsx`）。設定在 `config\pdf2zh.json`（刪掉這個檔就整個關閉）；譯文存在 `data\MarginChat\PageTranslations\`（不進備份，超過 2 GB 自動清最久沒開的） |
 
 ## 版本號（本機自訂，與上游無關）
 
@@ -91,7 +91,7 @@ Ollama 估算 VRAM 偏保守，預設只把 33 層中的 31 層放上 GPU，剩�
 powershell -ExecutionPolicy Bypass -File scripts\build-eatastar.ps1 -Bump minor -Note "這次改了什麼"
 ```
 
-腳本依序：更新版本號 → 跑測試（失敗就停止）→ 建置 → 部署到 `apps\eatastar`（舊版移到 `apps\eatastar-prev`）→ 寫入 `CHANGELOG.md`。之後照下方「版本控制」的步驟 commit。
+腳本依序：更新版本號 → 跑測試（失敗就停止）→ 建置 → 部署到 `apps\eatastar`（舊版移到 `apps\eatastar-prev`）→ 寫入 `CHANGELOG.md` → 改版號時在 `src\eatastar` commit「Release vX.Y.Z」並打 tag。之後照下方「版本控制」的步驟 commit，並在本資料夾打同版號 tag（流程見 `CLAUDE.md`）。
 
 ## 版本控制（git）
 
@@ -119,14 +119,14 @@ powershell -ExecutionPolicy Bypass -File scripts\build-eatastar.ps1 -Bump minor 
 
 ## 升級
 
-- **Eatastar**：`cd src\eatastar && git pull` 並把本機 branch rebase 上去，再執行 `scripts\build-eatastar.ps1`（見「版本號」）。確認資料正常後才刪 `apps\eatastar-prev`。
-- **pdf2zh**：`cd src\pdfmathtranslate && git pull`，再 `uv pip install --python apps\pdf2zh\Scripts\python.exe .\src\pdfmathtranslate`。
+- **Eatastar**：`cd src\eatastar && git pull --rebase`，再執行 `scripts\build-eatastar.ps1`（見「版本號」）。確認資料正常後才刪 `apps\eatastar-prev`。
+- **pdf2zh**：`cd src\pdfmathtranslate && git pull --rebase`，再 `uv pip install --python apps\pdf2zh\Scripts\python.exe .\src\pdfmathtranslate`。
 - **Ollama**：下載新版 `ollama-windows-amd64.zip`，比對 SHA256，覆蓋解壓到 `apps\ollama`。模型不受影響。
 
 **建置前一定要先載入工具鏈環境**，否則 pnpm store、Electron cache、uv 會跑到 `D:\` 根目錄或 C 槽：
 
 ```powershell
-. D:\AI-PaperReader\scripts\build-env.ps1
+. .\scripts\build-env.ps1   # 在專案根目錄執行
 ```
 
 ## 資料夾內容
@@ -134,7 +134,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-eatastar.ps1 -Bump minor 
 | 資料夾 | 內容 |
 |---|---|
 | `apps\` | 執行檔：Eatastar（自編）、pdf2zh venv（自裝）、Ollama（官方 zip） |
-| `src\` | 兩個 repo 的原始碼（含本機修改 branch） |
+| `src\` | 兩個 repo 的原始碼（本機修改在各自的 `main`） |
 | `models\` | Ollama 模型 |
 | `data\` | 程式資料（junction 目標）與 `backups\` |
 | `papers\` | `inbox\` 待讀、`translated\` 譯文 |
