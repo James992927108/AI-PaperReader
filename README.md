@@ -109,7 +109,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-eatastar.ps1 -Bump minor 
 - 專用 VRAM 8 GB，Ollama 偵測到可用約 6.9 GB。9B 模型加了 `num_gpu 99`，配 64k context 時 **100% GPU**：模型 6.4 GiB，VRAM 只剩約 360 MB。`4b` 是 100% GPU。
 - 64k context 實測：47k token 的 prompt 讀取 28.5 秒（1647 tok/s），生成 34.8 tok/s。同一份文件追問時 Ollama 會沿用前面算好的 KV cache，不會每次重讀。
 - 工作管理員的「共用 GPU 記憶體」是系統 RAM 透過 PCIe 借給 GPU 用，頻寬遠低於 VRAM。Ollama 自己會把放不下的層交給 CPU 跑，這比讓 GPU 經 PCIe 讀共用記憶體快，所以不必刻意使用共用記憶體。
-- 建議在 NVIDIA 控制面板 → 管理 3D 設定 → 程式設定 → 加入 `apps\ollama\ollama.exe` →「CUDA - 系統記憶體後援原則」設為「偏好無系統記憶體後援」，避免 VRAM 被其他程式佔走時，驅動程式偷偷把模型搬到共用記憶體而突然變慢。
+- 建議在 NVIDIA 控制面板 → 管理 3D 設定 → 程式設定 → 加入 `apps\ollama\lib\ollama\llama-server.exe`（實際在 GPU 上跑模型的是它，不是 `ollama.exe`）→「CUDA - 系統記憶體後援原則」設為「偏好無系統記憶體後援」，避免 VRAM 被其他程式佔走時，驅動程式偷偷把模型搬到共用記憶體而突然變慢。設成無後援後，VRAM 不夠時會直接載入失敗並顯示錯誤，而不是默默變慢。這台電腦目前沒有安裝 NVIDIA 控制面板，可從 Microsoft Store 安裝「NVIDIA Control Panel」。
 - Ollama 設定集中在 `config\ollama.json`（執行檔、模型位置、context 長度、flash attention、`q8_0` KV cache、停用雲端模型）。Eatastar 自動啟動 Ollama 與 `scripts\env.ps1` 讀的是同一份。`q8_0` KV cache 讓 KV cache 少佔一半 VRAM。
 - Eatastar 啟動時若 Ollama 已在執行（例如正在翻譯），會直接沿用，關閉 Eatastar 時也不會停掉它。
 
