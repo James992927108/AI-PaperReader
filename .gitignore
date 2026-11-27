@@ -16,3 +16,6 @@
 
 # 執行紀錄
 /logs/
+
+# Python bytecode from scripts/tests
+__pycache__/
