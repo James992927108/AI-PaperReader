@@ -1,5 +1,5 @@
-From 1bf91b9784d7260ded42b4e15c615ca654025f64 Mon Sep 17 00:00:00 2001
-From: "AnthonyTeng" <james992927108@gmail.com>
+From 5c2feecc13ee21ce8edccde22e8b28ff55cad449 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
 Date: Fri, 27 Nov 2026 11:05:56 +0800
 Subject: [PATCH] Page translation: reader toggle and translated page view
 

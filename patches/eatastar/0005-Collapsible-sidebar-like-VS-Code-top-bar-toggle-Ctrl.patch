@@ -1,5 +1,5 @@
-From 99cff99e9b5b01f5266e4c4a8dc918aa7c5b4cf0 Mon Sep 17 00:00:00 2001
-From: "AnthonyTeng" <james992927108@gmail.com>
+From 5f21bf7af6e93d6206110e66790b705eb40efc56 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
 Date: Thu, 26 Nov 2026 17:49:34 +0800
 Subject: [PATCH] Collapsible sidebar like VS Code (top-bar toggle, Ctrl+B)
 

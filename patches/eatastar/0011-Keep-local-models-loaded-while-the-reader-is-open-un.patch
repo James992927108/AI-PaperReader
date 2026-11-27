@@ -1,5 +1,5 @@
-From e9fe747fe596ac73fdf386f15f141257d542f2f1 Mon Sep 17 00:00:00 2001
-From: "AnthonyTeng" <james992927108@gmail.com>
+From 0306b35814e7089edb8e2ab3c87feaf3c9a19d11 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
 Date: Fri, 27 Nov 2026 10:29:22 +0800
 Subject: [PATCH] Keep local models loaded while the reader is open; unload on
  quit

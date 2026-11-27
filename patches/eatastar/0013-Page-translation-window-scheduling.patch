@@ -1,5 +1,5 @@
-From 1cc6413ad7e956e4cf50e271dc4af759e0e83b99 Mon Sep 17 00:00:00 2001
-From: "AnthonyTeng" <james992927108@gmail.com>
+From f9ae723d32c5d421a2c95776d15e1894f1ab2e4e Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
 Date: Fri, 27 Nov 2026 10:57:14 +0800
 Subject: [PATCH] Page translation: window scheduling
 

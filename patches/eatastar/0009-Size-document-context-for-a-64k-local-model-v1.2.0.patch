@@ -1,5 +1,5 @@
-From c07e29445e259590070d8ba1f678391bfb85273d Mon Sep 17 00:00:00 2001
-From: "AnthonyTeng" <james992927108@gmail.com>
+From 6a375e173811dcf14b8e6cd806a4ce39c0601998 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
 Date: Fri, 27 Nov 2026 10:03:54 +0800
 Subject: [PATCH] Size document context for a 64k local model (v1.2.0)
 

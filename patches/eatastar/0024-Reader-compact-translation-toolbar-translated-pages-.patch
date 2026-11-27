@@ -1,5 +1,5 @@
-From 77173ba7768ed54fdaf3b4d19eed6cade71ef3a5 Mon Sep 17 00:00:00 2001
-From: "AnthonyTeng" <james992927108@gmail.com>
+From 237cabc4403190c673d813703bbd332035ae033b Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
 Date: Fri, 27 Nov 2026 13:41:12 +0800
 Subject: [PATCH] Reader: compact translation toolbar, translated pages follow
  the palette, chat text size

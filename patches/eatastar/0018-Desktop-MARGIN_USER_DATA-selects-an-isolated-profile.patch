@@ -1,5 +1,5 @@
-From afcbcc45809bd0c9b23fd285c17c472731bde4a6 Mon Sep 17 00:00:00 2001
-From: "AnthonyTeng" <james992927108@gmail.com>
+From 9a65b3e9533590cb0c7b8cf5a4e9a88e2b29d862 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
 Date: Fri, 27 Nov 2026 11:09:38 +0800
 Subject: [PATCH] Desktop: MARGIN_USER_DATA selects an isolated profile for
  end-to-end tests

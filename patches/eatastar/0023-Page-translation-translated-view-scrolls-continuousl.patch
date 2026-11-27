@@ -1,5 +1,5 @@
-From 770ef837580bf5ea30c142e969d190f68ff16884 Mon Sep 17 00:00:00 2001
-From: "AnthonyTeng" <james992927108@gmail.com>
+From 14168c44fef707f9cc77e80b62bd8154ebc3fec8 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
 Date: Fri, 27 Nov 2026 12:20:42 +0800
 Subject: [PATCH] Page translation: translated view scrolls continuously
 

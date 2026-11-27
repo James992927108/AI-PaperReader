@@ -1,5 +1,5 @@
-From 94bcbef36252af2a9098248499c172276a2c4422 Mon Sep 17 00:00:00 2001
-From: "AnthonyTeng" <james992927108@gmail.com>
+From c6d8916be2e95498031c80ae43162a052734c6af Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
 Date: Thu, 26 Nov 2026 18:02:03 +0800
 Subject: [PATCH] v1.0.1: token-aware document context with overview fallback;
  own version line

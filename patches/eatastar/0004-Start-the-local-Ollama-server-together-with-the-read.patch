@@ -1,5 +1,5 @@
-From f22cd317f0a9a1a2cbbc5111152a228eb2bc2093 Mon Sep 17 00:00:00 2001
-From: "AnthonyTeng" <james992927108@gmail.com>
+From cbcea9413ce1f844d6ac18d4cc0d2700a7ddbfe1 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
 Date: Thu, 26 Nov 2026 17:22:30 +0800
 Subject: [PATCH] Start the local Ollama server together with the reader
 
