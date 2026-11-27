@@ -13,6 +13,10 @@ spec.loader.exec_module(module)
 Worker = module.Worker
 
 
+def keep(data, pages):
+    return data
+
+
 class WorkerTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -32,7 +36,7 @@ class WorkerTest(unittest.TestCase):
         def fake(**kwargs):
             self.calls.append(kwargs)
             return b"MONO", b"DUAL"
-        Worker(translate=fake, out=self.messages.append).handle(self.request())
+        Worker(translate=fake, out=self.messages.append, select=keep).handle(self.request())
         self.assertEqual(Path(self.out).read_bytes(), b"MONO")
         self.assertEqual(self.messages[-1], {"id": "a", "ok": True})
         self.assertEqual(self.calls[0]["pages"], [2])
@@ -42,7 +46,7 @@ class WorkerTest(unittest.TestCase):
     def test_failure_is_reported_not_raised(self):
         def fake(**kwargs):
             raise RuntimeError("boom")
-        Worker(translate=fake, out=self.messages.append).handle(self.request())
+        Worker(translate=fake, out=self.messages.append, select=keep).handle(self.request())
         self.assertEqual(self.messages[-1], {"id": "a", "ok": False, "error": "boom", "cancelled": False})
         self.assertFalse(os.path.exists(self.out))
 
@@ -56,7 +60,7 @@ class WorkerTest(unittest.TestCase):
                     raise RuntimeError("cancelled by user")
                 time.sleep(0.01)
             return b"MONO", b"DUAL"
-        worker = Worker(translate=fake, out=self.messages.append)
+        worker = Worker(translate=fake, out=self.messages.append, select=keep)
         runner = threading.Thread(target=worker.handle, args=(self.request(),))
         runner.start()
         started.wait(2)
@@ -68,7 +72,7 @@ class WorkerTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.out))
 
     def test_cancel_unknown_id_is_ignored(self):
-        worker = Worker(translate=lambda **kwargs: (b"M", b"D"), out=self.messages.append)
+        worker = Worker(translate=lambda **kwargs: (b"M", b"D"), out=self.messages.append, select=keep)
         worker.cancel("nope")
         self.assertEqual(self.messages, [])
 
@@ -76,7 +80,7 @@ class WorkerTest(unittest.TestCase):
         def fake(**kwargs):
             self.calls.append(kwargs)
             return b"M", b"D"
-        worker = Worker(translate=fake, out=self.messages.append)
+        worker = Worker(translate=fake, out=self.messages.append, select=keep)
         bad = [
             {"id": "a", "source": self.src, "pages": [2]},
             {"id": "a", "source": self.src, "pages": "2", "output": self.out},
@@ -89,6 +93,37 @@ class WorkerTest(unittest.TestCase):
             self.assertFalse(self.messages[-1]["ok"], request)
             self.assertEqual(self.messages[-1]["id"], "a")
         self.assertEqual(self.calls, [])
+
+
+class SelectPagesTest(unittest.TestCase):
+    def test_batch_file_holds_only_the_requested_pages(self):
+        messages, selected = [], []
+
+        def select(data, pages):
+            selected.append((data, list(pages)))
+            return b"ONLY-" + bytes(str(pages), "ascii")
+        with tempfile.TemporaryDirectory() as folder:
+            src = os.path.join(folder, "source.pdf")
+            Path(src).write_bytes(b"%PDF")
+            out = os.path.join(folder, "batch-3-4.pdf")
+            Worker(translate=lambda **kwargs: (b"FULL-MONO", b"DUAL"), out=messages.append, select=select).handle(
+                {"id": "a", "source": src, "pages": [2, 3], "output": out})
+            self.assertEqual(Path(out).read_bytes(), b"ONLY-[2, 3]")
+        self.assertEqual(selected, [(b"FULL-MONO", [2, 3])])
+        self.assertEqual(messages[-1], {"id": "a", "ok": True})
+
+    def test_real_select_keeps_pages_in_order(self):
+        try:
+            import pymupdf
+        except ImportError:
+            self.skipTest("pymupdf only exists in the pdf2zh venv")
+        doc = pymupdf.open()
+        for number in range(5):
+            doc.new_page().insert_text((72, 72), f"page {number}")
+        picked = pymupdf.open(stream=module.select_pages(doc.tobytes(), [2, 3]), filetype="pdf")
+        self.assertEqual(picked.page_count, 2)
+        self.assertIn("page 2", picked[0].get_text())
+        self.assertIn("page 3", picked[1].get_text())
 
 
 class ParseLineTest(unittest.TestCase):

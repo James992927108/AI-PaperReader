@@ -5,7 +5,7 @@ talks to it over stdin/stdout, one JSON object per line (UTF-8):
 
   worker -> {"ready": true}                       once the layout model is loaded
   main   -> {"id", "source", "pages", "output"}   pages are 0-based; absolute paths
-  worker -> {"id", "ok": true}                     mono PDF written to "output"
+  worker -> {"id", "ok": true}                     "output" holds only the requested pages, in order
   worker -> {"id", "ok": false, "error", "cancelled"}
   main   -> {"cancel": id}                         cancel a running or queued request
 
@@ -34,6 +34,14 @@ def parse_line(line):
     return message if isinstance(message, dict) else None
 
 
+def select_pages(data, pages):
+    """Keep only `pages` (0-based, in order) of a PDF, so each batch file stays small."""
+    import pymupdf
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    doc.select(list(pages))
+    return doc.tobytes(garbage=3, deflate=True)
+
+
 def _valid(request):
     pages = request.get("pages")
     return (
@@ -48,9 +56,10 @@ def _valid(request):
 class Worker:
     """Runs one translation at a time; cancel() may be called from another thread."""
 
-    def __init__(self, translate, out):
+    def __init__(self, translate, out, select=select_pages):
         self._translate = translate
         self._out = out
+        self._select = select
         self._lock = threading.Lock()
         self._events = {}
 
@@ -79,7 +88,7 @@ class Worker:
                 raise RuntimeError("cancelled before start")
             stream = Path(request["source"]).read_bytes()
             mono, _dual = self._translate(stream=stream, pages=list(request["pages"]), thread=1, cancellation_event=event)
-            Path(temporary).write_bytes(mono)
+            Path(temporary).write_bytes(self._select(mono, request["pages"]))
             os.replace(temporary, output)
             self._out({"id": request_id, "ok": True})
         except BaseException as error:  # CancelledError is a BaseException
