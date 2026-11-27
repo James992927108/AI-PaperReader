@@ -11,6 +11,7 @@
 | 只翻部分頁 / 換模型 | `powershell -ExecutionPolicy Bypass -File scripts\translate.ps1 paper.pdf -Pages 1-3 -Model qwen3.5:9b` |
 | 釋放 VRAM | 關閉 Eatastar 即可；只用過翻譯、或 Ollama 殘留時，雙擊 `stop.cmd` |
 | 問公式 | 在 Eatastar 截圖公式再問（qwen3.5 能看圖），不要選字 |
+| 調整聊天／PDF 大小 | 拖曳兩者之間的分隔線（按兩下還原）；頂列「版面」選預設比例或左右／上下排列；側邊欄右緣也能拖曳，Ctrl+B 收合 |
 
 Eatastar 已內建兩組本機 Ollama 連線（首頁「AI / API 連線」下拉選單），不需手動設定，介面預設繁體中文：
 
@@ -63,7 +64,7 @@ Eatastar 已內建兩組本機 Ollama 連線（首頁「AI / API 連線」下拉
 | repo | branch | 修改內容 |
 |---|---|---|
 | `src\pdfmathtranslate` | `local/ollama-no-think` | `pdf2zh/translator.py`：Ollama 請求加 `think=False`。沒有這個修改，qwen3.5 每段都會先思考數千 token，2 頁卡 15 分鐘以上 |
-| `src\eatastar` | `local/ollama-nothink-alias` | ① `desktop/model-network.cjs`：模型名稱含 `nothink` 時，請求加 `reasoning_effort: "none"`<br>② 介面預設繁體中文；回答與劃詞翻譯 prompt 加上台灣用語<br>③ `desktop/profile-store.cjs`：沒有存過設定時，預設帶入兩組本機 Ollama 連線<br>④ 繁中介面「這里／那里」改為「這裡／那裡」<br>⑤ `desktop/local-ollama.cjs`：開啟時依 `config\ollama.json` 在背景啟動 Ollama，關閉時停止<br>⑥ 左側欄可收合（頂列左側按鈕或 Ctrl+B），狀態會記住<br>⑦ `src/domain/document-context.ts`：PDF 內容以估算 token 控制在 16k context 內；問題與文件沒有共同字詞時改送各頁開頭概覽<br>⑧ 自訂版本號 v1.x（`package.json` 的 `upstreamVersion` 記上游版本） |
+| `src\eatastar` | `local/ollama-nothink-alias` | ① `desktop/model-network.cjs`：模型名稱含 `nothink` 時，請求加 `reasoning_effort: "none"`<br>② 介面預設繁體中文；回答與劃詞翻譯 prompt 加上台灣用語<br>③ `desktop/profile-store.cjs`：沒有存過設定時，預設帶入兩組本機 Ollama 連線<br>④ 繁中介面「這里／那里」改為「這裡／那裡」<br>⑤ `desktop/local-ollama.cjs`：開啟時依 `config\ollama.json` 在背景啟動 Ollama，關閉時停止<br>⑥ 左側欄可收合（頂列左側按鈕或 Ctrl+B），狀態會記住<br>⑦ `src/domain/document-context.ts`：PDF 內容以估算 token 控制在 16k context 內；問題與文件沒有共同字詞時改送各頁開頭概覽<br>⑧ 自訂版本號 v1.x（`package.json` 的 `upstreamVersion` 記上游版本）<br>⑨ `src/domain/split-layout.ts`、`src/components/SplitLayout.tsx`：聊天／文件分隔線與側邊欄可拖曳，「版面」選單有 3:7／4:6／5:5／6:4 與自動／左右／上下；各窗格有最小尺寸<br>⑩ `desktop/main.cjs`、`desktop/desktop-bridge.cjs`：結束對話框與選單跟隨介面語言（語言存在 `data\MarginChat\interface-locale.txt`，預設 zh-TW）；關閉時儲存未確認的原因寫入 `data\MarginChat\logs\startup.log` |
 
 ## 版本號（本機自訂，與上游無關）
 
@@ -73,7 +74,7 @@ Eatastar 已內建兩組本機 Ollama 連線（首頁「AI / API 連線」下拉
 | 上游 `upstreamVersion` | 目前基於的上游版本（0.1.45），跟上游同步時才改 |
 | 建置 `buildId` | `YYYYMMDD.n`，同一天第 n 次建置 |
 
-畫面右上角顯示「v1.0.0 · 上游 0.1.45」。每次修改 Eatastar 後，先關閉 Eatastar，再執行：
+畫面左上角標題旁顯示「v1.1.2 · 上游 0.1.45」這類版本標籤。每次修改 Eatastar 後，先關閉 Eatastar，再執行：
 
 ```powershell
 # -Bump minor（新功能）/ patch（修 bug）/ none（只重建）

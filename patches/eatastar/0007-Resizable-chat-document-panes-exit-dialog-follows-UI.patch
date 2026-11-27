@@ -1,0 +1,617 @@
+From 1546c88a07ecdb9d5583cc5f53417e17382c084c Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 09:29:57 +0800
+Subject: [PATCH] Resizable chat/document panes; exit dialog follows UI
+ language (v1.1.2)
+
+- Drag the chat/document divider and the sidebar edge (double-click resets,
+  arrow keys step); Layout menu offers 3:7, 4:6, 5:5, 6:4 and
+  auto / side-by-side / stacked. Panes keep minimum sizes; auto stacks the
+  document above the chat when the workspace is too narrow.
+- Native exit dialog and menu no longer depend on a single startup IPC
+  message: default zh-TW, last reported language persisted, zh-TW dialog
+  strings added, locale re-announced with each close-handler registration.
+- Desktop bridge logs why a close-time save was not confirmed
+  (renderer-not-ready / timeout / renderer-failed / untrusted IPC).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/desktop-bridge.cjs     |  21 ++--
+ outputs/client/desktop/main.cjs               |  25 ++++-
+ outputs/client/package.json                   |   6 +-
+ outputs/client/src/App.tsx                    |  55 ++++++++-
+ outputs/client/src/components/SplitLayout.tsx | 105 ++++++++++++++++++
+ outputs/client/src/domain/split-layout.ts     |  68 ++++++++++++
+ outputs/client/src/i18n/messages.ts           |  17 +++
+ outputs/client/src/i18n/traditional.ts        |  17 +++
+ outputs/client/src/styles.css                 |  31 ++++++
+ outputs/client/tests/desktop-close.test.ts    |  13 +++
+ outputs/client/tests/split-layout.test.ts     |  38 +++++++
+ 11 files changed, 377 insertions(+), 19 deletions(-)
+ create mode 100644 outputs/client/src/components/SplitLayout.tsx
+ create mode 100644 outputs/client/src/domain/split-layout.ts
+ create mode 100644 outputs/client/tests/split-layout.test.ts
+
+diff --git a/outputs/client/desktop/desktop-bridge.cjs b/outputs/client/desktop/desktop-bridge.cjs
+index 02861ed..9754e99 100644
+--- a/outputs/client/desktop/desktop-bridge.cjs
++++ b/outputs/client/desktop/desktop-bridge.cjs
+@@ -1,17 +1,24 @@
+ const { randomUUID } = require('node:crypto');
+ 
+-function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, timeoutMs = 15000, onLocale = () => {} }) {
++function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, timeoutMs = 15000, onLocale = () => {}, log = () => {} }) {
+   let ready = false;
+   let pending;
++  // Local patch: record why a close-time save was not confirmed (lifecycle codes only, no content).
++  const check = (event, channel) => {
++    if (event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame && isLocalPage(event.senderFrame?.url || '')) return true;
++    log('ipc-untrusted', { reason: channel });
++    return false;
++  };
+   const trusted = event => event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame && isLocalPage(event.senderFrame?.url || '');
+-  const onReady = event => { if (trusted(event)) ready = true; };
+-  const onNotReady = event => { if (trusted(event)) ready = false; };
+-  const onLanguage = (event, locale) => { if (trusted(event) && ['zh-CN', 'en', 'es', 'ja', 'zh-TW', 'de', 'ar', 'fr'].includes(locale)) onLocale(locale); };
++  const onReady = event => { if (check(event, 'ready')) ready = true; };
++  const onNotReady = event => { if (check(event, 'not-ready')) ready = false; };
++  const onLanguage = (event, locale) => { if (check(event, 'locale') && ['zh-CN', 'en', 'es', 'ja', 'zh-TW', 'de', 'ar', 'fr'].includes(locale)) onLocale(locale); };
+   const onResult = (event, result) => {
+-    if (!trusted(event) || !pending || result?.id !== pending.id) return;
++    if (!check(event, 'close-result') || !pending || result?.id !== pending.id) return;
+     clearTimeout(pending.timer);
+     const resolve = pending.resolve;
+     pending = undefined;
++    log('close-save', { reason: result.ok === true ? 'saved' : 'renderer-failed' });
+     resolve(result.ok === true);
+   };
+   ipcMain.on('learn:ready', onReady);
+@@ -25,12 +32,12 @@ function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, timeo
+   });
+   return {
+     waitForSave() {
+-      if (!ready) return Promise.resolve(false);
++      if (!ready) { log('close-save', { reason: 'renderer-not-ready' }); return Promise.resolve(false); }
+       if (pending) return pending.promise;
+       const id = randomUUID();
+       let resolve;
+       const promise = new Promise(done => { resolve = done; });
+-      const timer = setTimeout(() => { if (pending?.id === id) { pending = undefined; resolve(false); } }, timeoutMs);
++      const timer = setTimeout(() => { if (pending?.id === id) { pending = undefined; log('close-save', { reason: 'timeout' }); resolve(false); } }, timeoutMs);
+       pending = { id, promise, resolve, timer };
+       window.webContents.send('learn:prepare-close', id);
+       return promise;
+diff --git a/outputs/client/desktop/main.cjs b/outputs/client/desktop/main.cjs
+index fd6a4bf..691ce73 100644
+--- a/outputs/client/desktop/main.cjs
++++ b/outputs/client/desktop/main.cjs
+@@ -37,7 +37,26 @@ let focusRequested = false;
+ let failureReported = false;
+ let desktopBridge;
+ let closeGuard;
+-let interfaceLocale = 'zh-CN';
++// Local patch: the native menu and exit dialog used to stay Simplified Chinese until the page
++// reported its language over IPC; if that message was missed, the dialog ignored the UI
++// language. Start from this build's default (zh-TW) and the last language the page reported.
++const SUPPORTED_LOCALES = ['zh-CN', 'en', 'es', 'ja', 'zh-TW', 'de', 'ar', 'fr'];
++const localeFile = join(profile, 'interface-locale.txt');
++let interfaceLocale = 'zh-TW';
++let localeReported = false;
++if (!smoke) void readFile(localeFile, 'utf8').then(value => {
++  if (localeReported || !SUPPORTED_LOCALES.includes(value.trim())) return;
++  interfaceLocale = value.trim(); if (app.isReady()) refreshMenu();
++}).catch(() => { /* First run: keep the default. */ });
++function reportLocale(locale) {
++  localeReported = true;
++  if (locale === interfaceLocale) return;
++  interfaceLocale = locale; refreshMenu();
++  if (!smoke) void writeFile(localeFile, locale, 'utf8').catch(() => { /* Preference only. */ });
++}
++const dialogWords = {
++  'zh-TW': { 'Saving is incomplete': '儲存尚未完成', 'Saving or automatic backup has not finished. Retry?': '這次儲存或自動備份尚未完成，要重試嗎？', 'Cancel keeps this window open. Quitting now may lose recent edits. Existing records and backups are kept.': '選擇「取消結束」會留在目前視窗。直接結束可能遺失最近的修改，已有紀錄和自動備份會保留。' },
++};
+ const menuKeys = ['Quit', 'Edit', 'View', 'Reload', 'Zoom in', 'Zoom out', 'Actual size', 'Full screen', 'Undo', 'Redo', 'Cut', 'Copy', 'Paste', 'Select all', 'Retry saving', 'Cancel exit', 'Quit anyway'];
+ const menuWords = Object.fromEntries(Object.entries({
+   es: ['Salir', 'Editar', 'Vista', 'Recargar', 'Ampliar', 'Alejar', 'Tamaño real', 'Pantalla completa', 'Deshacer', 'Rehacer', 'Cortar', 'Copiar', 'Pegar', 'Seleccionar todo', 'Reintentar guardado', 'Cancelar salida', 'Salir igualmente'],
+@@ -47,7 +66,7 @@ const menuWords = Object.fromEntries(Object.entries({
+   fr: ['Quitter', 'Édition', 'Affichage', 'Recharger', 'Agrandir', 'Réduire', 'Taille réelle', 'Plein écran', 'Annuler', 'Rétablir', 'Couper', 'Copier', 'Coller', 'Tout sélectionner', 'Réessayer l’enregistrement', 'Annuler la fermeture', 'Quitter quand même'],
+   'zh-TW': ['結束', '編輯', '檢視', '重新載入', '放大', '縮小', '實際大小', '全螢幕', '復原', '重做', '剪下', '複製', '貼上', '全選', '重試儲存', '取消結束', '直接結束'],
+ }).map(([code, words]) => [code, Object.fromEntries(menuKeys.map((key, i) => [key, words[i]]))]));
+-const local = (zh, en) => interfaceLocale === 'zh-CN' ? zh : menuWords[interfaceLocale]?.[en] || en;
++const local = (zh, en) => interfaceLocale === 'zh-CN' ? zh : menuWords[interfaceLocale]?.[en] || dialogWords[interfaceLocale]?.[en] || en;
+ function refreshMenu() {
+   Menu.setApplicationMenu(Menu.buildFromTemplate([
+     { label: 'AI-Embedded Paper PDF Reader', submenu: [{ label: local('退出', 'Quit'), role: 'quit' }] },
+@@ -172,7 +191,7 @@ if (!ownsLock) {
+       backgroundColor: '#fff8e7', show: !smoke || (interactiveSmoke && !hiddenSmoke), autoHideMenuBar: true, icon: join(__dirname, 'icon.png'),
+       webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, allowRunningInsecureContent: false, spellcheck: false, devTools: !packaged },
+     });
+-    desktopBridge = installDesktopBridge({ ipcMain, window, isLocalPage, backupStore: createBackupStore({ directory: join(profile, 'Backups'), version: app.getVersion() }), onLocale: locale => { interfaceLocale = locale; refreshMenu(); } });
++    desktopBridge = installDesktopBridge({ ipcMain, window, isLocalPage, backupStore: createBackupStore({ directory: join(profile, 'Backups'), version: app.getVersion() }), onLocale: reportLocale, log: (phase, details) => startupLog.write(phase, details) });
+     closeGuard = createCloseGuard({
+       save: async () => { const saved = await desktopBridge.waitForSave(); report.exitSaveAcknowledged = saved; if (smoke && !saved) report.passed = false; return saved; }, shutdown,
+       quit: () => { quitting = true; if (smoke) void saveSmokeReport().finally(() => app.quit()); else app.quit(); },
+diff --git a/outputs/client/package.json b/outputs/client/package.json
+index b0a6828..108be63 100644
+--- a/outputs/client/package.json
++++ b/outputs/client/package.json
+@@ -1,8 +1,8 @@
+ {
+   "name": "ai-embedded-paper-pdf-reader-client",
+-  "version": "1.0.1",
++  "version": "1.1.2",
+   "upstreamVersion": "0.1.45",
+-  "buildId": "20261126.4",
++  "buildId": "20261127.3",
+   "private": true,
+   "license": "MIT",
+   "type": "module",
+@@ -45,5 +45,5 @@
+     "typescript": "7.0.2",
+     "vite": "8.3.4"
+   },
+-  "buildTime": "2026-11-26T10:00:46.447Z"
++  "buildTime": "2026-11-27T01:28:12.673Z"
+ }
+diff --git a/outputs/client/src/App.tsx b/outputs/client/src/App.tsx
+index 348db1e..b8bcfa2 100644
+--- a/outputs/client/src/App.tsx
++++ b/outputs/client/src/App.tsx
+@@ -50,7 +50,11 @@ import { figureCache, figureDataURL, type PreparedFigureImage } from './adapters
+ import { updateFigureStrokes } from './domain/workspace';
+ import { DEFAULT_RESPONSE_PROMPT, responsePreference } from './domain/response-language';
+ import { parseDocumentFile, documentFileKind, DOCUMENT_ACCEPT, READER_ACCEPT } from './adapters/documents';
++import type { CSSProperties } from 'react';
++import { ResizeHandle, SplitLayoutMenu } from './components/SplitLayout';
++import { AUTO_ROW_MIN_WIDTH, DEFAULT_SPLIT_LAYOUT, clampChatShare, clampSidebar, parseSplitLayout, resolveOrientation, shareFromPointer } from './domain/split-layout';
+ const SIDEBAR_COLLAPSED_KEY = 'ai-paper-pdf-reader.sidebar-collapsed.v1';
++const SPLIT_LAYOUT_KEY = 'ai-paper-pdf-reader.split-layout.v1';
+ 
+ const DEFAULT_SETTINGS: ModelSettings = { mode: 'demo', baseURL: 'https://api.openai.com/v1', model: '', systemPrompt: DEFAULT_RESPONSE_PROMPT, hasApiKey: false, apiFormat: 'openai-chat', profiles: [], activeProfileId: null, persistence: 'session' };
+ type Busy = { conversationId: string; messageId: string; versionId: string; controller: AbortController };
+@@ -96,6 +100,40 @@ export default function App() {
+     window.addEventListener('keydown', onKey);
+     return () => window.removeEventListener('keydown', onKey);
+   }, []);
++  // Local patch: draggable chat / document divider and sidebar width, remembered on this device.
++  const [splitLayout, setSplitLayout] = useState(() => { try { return parseSplitLayout(window.localStorage.getItem(SPLIT_LAYOUT_KEY)); } catch { return { ...DEFAULT_SPLIT_LAYOUT }; } });
++  useEffect(() => { try { window.localStorage.setItem(SPLIT_LAYOUT_KEY, JSON.stringify(splitLayout)); } catch { /* Preference only. */ } }, [splitLayout]);
++  const [workspaceElement, setWorkspaceElement] = useState<HTMLDivElement | null>(null);
++  const shellRef = useRef<HTMLDivElement>(null);
++  const [autoRow, setAutoRow] = useState(true);
++  useEffect(() => {
++    if (!workspaceElement) return;
++    const observer = new ResizeObserver(([entry]) => { if (entry.contentRect.width > 0) setAutoRow(entry.contentRect.width >= AUTO_ROW_MIN_WIDTH); });
++    observer.observe(workspaceElement);
++    return () => observer.disconnect();
++  }, [workspaceElement]);
++  const splitOrientation = resolveOrientation(splitLayout.orientation, autoRow ? AUTO_ROW_MIN_WIDTH : 0);
++  const chatShare = splitLayout[splitOrientation];
++  const dragShare = useRef(chatShare), dragSidebar = useRef(splitLayout.sidebar);
++  const rtl = () => document.documentElement.dir === 'rtl';
++  const moveSplit = (point: { x: number; y: number }) => {
++    if (!workspaceElement) return;
++    const rect = workspaceElement.getBoundingClientRect();
++    dragShare.current = shareFromPointer(rect, rtl() && splitOrientation === 'row' ? { x: rect.left + rect.right - point.x, y: point.y } : point, splitOrientation);
++    workspaceElement.style.setProperty('--chat-share', String(dragShare.current));
++  };
++  const commitSplit = (share: number) => {
++    const rect = workspaceElement?.getBoundingClientRect();
++    const next = rect ? clampChatShare(share, splitOrientation === 'row' ? rect.width : rect.height, splitOrientation) : share;
++    setSplitLayout(layout => ({ ...layout, [splitOrientation]: next }));
++  };
++  const moveSidebar = (point: { x: number; y: number }) => {
++    const shell = shellRef.current; if (!shell) return;
++    const rect = shell.getBoundingClientRect();
++    dragSidebar.current = clampSidebar(rtl() ? rect.right - point.x : point.x - rect.left);
++    shell.style.setProperty('--sidebar-width', dragSidebar.current + 'px');
++    shell.querySelector('.sidebar')?.classList.add('sidebar-sized');
++  };
+   const [openAnnotationId, setOpenAnnotationId] = useState<string | null>(null);
+   const [notice, setNotice] = useState('');
+   const [mainBusyId, setMainBusyId] = useState<string | null>(null);
+@@ -117,7 +155,9 @@ export default function App() {
+   const uploadInput = useRef<HTMLInputElement>(null);
+   const notify = useCallback((text: string) => setNotice(text), []);
+   useEffect(() => { getSettings().then(setSettings).catch(() => notify('模型服务暂未连接，请重新启动客户端。')); }, [notify]);
+-  useEffect(() => desktop()?.onPrepareClose(async () => {
++  // Local patch: re-announce the UI language with every close-handler registration so the
++  // native exit dialog follows it even if the first announcement was missed.
++  useEffect(() => { desktop()?.setLocale?.(getLocale()); return desktop()?.onPrepareClose(async () => {
+     const attempt = ++closeAttempt.current;
+     closingRef.current = true; setClosing(true);
+     try {
+@@ -134,7 +174,7 @@ export default function App() {
+       document.dispatchEvent(new Event('learn:save-edits'));
+       await flush(); await checkpoint({ force: true });
+     } finally { if (attempt === closeAttempt.current) { closingRef.current = false; setClosing(false); } }
+-  }, () => { closeAttempt.current++; closingRef.current = false; setClosing(false); }), [flush, checkpoint]);
++  }, () => { closeAttempt.current++; closingRef.current = false; setClosing(false); }); }, [flush, checkpoint]);
+   useEffect(() => {
+     if (!notice) return;
+     const timeout = setTimeout(() => setNotice(''), 6500);
+@@ -145,6 +185,7 @@ export default function App() {
+   const conversationIds = workspace && JSON.stringify(workspace.conversations.map(c => c.id));
+   useEffect(() => { if (conversationIds) pruneChatPositions(JSON.parse(conversationIds)); }, [conversationIds]);
+   const openDocument = active?.documents?.find(d => d.id === openDocumentId);
++  const splitActive = Boolean(openDocument && !readerFocused);
+   const reopenDocument = active?.documents?.find(document => lastReader?.conversationId === active.id && document.id === lastReader.documentId) || active?.documents?.find(document => document.kind === 'pdf') || active?.documents?.[0];
+   useEffect(() => { if (chatTextReference && (!active || !hasChatTextSource(active, chatTextReference))) setChatTextReference(null); }, [active, chatTextReference]);
+   const activeFileGroups = useMemo(() => active ? conversationFileGroups(library.groups, active) : [], [library.groups, active]);
+@@ -528,9 +569,10 @@ export default function App() {
+     onUndoDelete={latestDeleted ? undoDelete : undefined} />;
+   const recoveryDialog = recoveryOpen && <RecoveryDialog recovery={Boolean(loadError)} onClose={() => setRecoveryOpen(false)} onRestore={restoreBackup} onCreate={() => checkpoint({ force: true })} onDeleted={invalidateCheckpoint} onExport={workspace ? (legacy, currentOnly) => downloadBackup(currentOnly ? current.current?.activeConversationId : undefined, legacy, true) : undefined} />;
+   if (!workspace || !active) return <div className="loading-screen"><PenLine size={30} /><h1>AI-Embedded Paper PDF Reader</h1><p>{t(loadError || t("正在打开你的阅读空间…"))}</p>{loadError && <div className="recovery-toolbar"><button onClick={() => setRecoveryOpen(true)} className="primary-button">{t("从备份恢复")}</button><button onClick={() => location.reload()} className="secondary-button">{t("重新打开")}</button></div>}{recoveryDialog}</div>;
+-  return <ChatTextReferenceProvider value={{ enabled: !closing && !fileBusy && !turnBusy && !settingsOpen && !recoveryOpen && !trashOpen, quote: quoteText }}><TranslationProvider settings={settings} scope={`${active.id}:${openDocument?.id || 'chat'}:${readerFocused}`} enabled={!closing && !fileBusy && !turnBusy && !settingsOpen && !recoveryOpen && !trashOpen} onSaveProfile={storeTranslationProfile} onDeleteProfile={removeProfile} onNotify={notify}><div className={'app-shell reader-primary' + (readerFocused ? ' reader-focused' : ' chat-open')}>
++  return <ChatTextReferenceProvider value={{ enabled: !closing && !fileBusy && !turnBusy && !settingsOpen && !recoveryOpen && !trashOpen, quote: quoteText }}><TranslationProvider settings={settings} scope={`${active.id}:${openDocument?.id || 'chat'}:${readerFocused}`} enabled={!closing && !fileBusy && !turnBusy && !settingsOpen && !recoveryOpen && !trashOpen} onSaveProfile={storeTranslationProfile} onDeleteProfile={removeProfile} onNotify={notify}><div ref={shellRef} className={'app-shell reader-primary' + (readerFocused ? ' reader-focused' : ' chat-open')} style={{ '--sidebar-width': splitLayout.sidebar + 'px' } as CSSProperties}>
+     {sidebarOpen && <button className="mobile-overlay" aria-label={t("关闭对话列表")} onClick={() => setSidebarOpen(false)} />}
+-    <aside className={'sidebar ' + (sidebarOpen ? 'sidebar-open' : '') + (sidebarCollapsed ? ' sidebar-collapsed' : '')}>
++    <aside className={'sidebar ' + (sidebarOpen ? 'sidebar-open' : '') + (sidebarCollapsed ? ' sidebar-collapsed' : '') + (splitLayout.sidebar !== DEFAULT_SPLIT_LAYOUT.sidebar ? ' sidebar-sized' : '')}>
++      {!sidebarCollapsed && !readerFocused && <ResizeHandle className="sidebar-resize" orientation="vertical" label={t('调整侧边栏宽度')} valueNow={splitLayout.sidebar / 4.2} onMove={moveSidebar} onEnd={() => { const width = dragSidebar.current; setSplitLayout(layout => ({ ...layout, sidebar: width })); }} onReset={() => { shellRef.current?.style.setProperty('--sidebar-width', DEFAULT_SPLIT_LAYOUT.sidebar + 'px'); setSplitLayout(layout => ({ ...layout, sidebar: DEFAULT_SPLIT_LAYOUT.sidebar })); }} onStep={delta => setSplitLayout(layout => ({ ...layout, sidebar: clampSidebar(layout.sidebar + (rtl() ? -delta : delta) * 16) }))} />}
+       <div className="brand"><span className="brand-mark"><PenLine size={20} /></span><span className="brand-name"><span className="brand-title">AI-Embedded Paper PDF Reader</span><small>{t("阅读与批注")}</small></span><button className="icon-button mobile-close" aria-label={t("关闭对话列表")} onClick={() => setSidebarOpen(false)}><X size={18} /></button></div>
+       <button className="new-conversation" disabled={fileBusy} onClick={newConversation}><Plus size={18} />{t("开启新对话")}<span>＋</span></button>
+       <button className="open-reading-file" disabled={fileBusy || mainBusyId !== null} onClick={chooseReaderFile}><BookOpen size={17} />{t("打开 PDF / 电子书")}</button>
+@@ -552,12 +594,13 @@ export default function App() {
+     <main className="main-pane">
+       <header className="topbar">
+         <div className="topbar-heading"><button className="icon-button sidebar-toggle" aria-label={t(sidebarCollapsed ? '展开侧边栏' : '收起侧边栏')} title={t(sidebarCollapsed ? '展开侧边栏' : '收起侧边栏') + ' (Ctrl+B)'} aria-expanded={!sidebarCollapsed} onClick={() => setSidebarCollapsed(value => !value)}>{sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</button><button className="icon-button mobile-menu" aria-label={t("打开对话列表")} onClick={() => setSidebarOpen(true)}><Menu size={20} /></button><span>{openDocument && readerFocused ? openDocument.name : active.title}</span><span className="version-badge" title={t("构建 {0} · {1}", [__APP_BUILD__, new Date(__APP_BUILD_TIME__).toLocaleString(getLocale(), { hour12: false })])}>v{__APP_VERSION__} · {t('上游 {0}', [__APP_UPSTREAM_VERSION__])}</span></div>
+-        <div className="topbar-actions"><TranslationButton /><div className="reader-mode-actions">{!openDocument && reopenDocument && <button type="button" className="reader-mode-button" aria-label={t('展开文档与聊天并排阅读')} title={t('展开文档：{0}', [reopenDocument.name])} disabled={fileBusy || turnBusy} onClick={() => expandReader('split')}><Columns2 size={17} /><span>{t('展开文档')}</span></button>}<button type="button" className="reader-mode-button" aria-label={t('返回阅读模式')} title={t('返回阅读模式')} disabled={fileBusy || turnBusy} onClick={() => expandReader('focused')}><BookOpen size={17} /><span>{t('阅读模式')}</span></button></div><button className="icon-button" aria-label={t("备份当前对话")} title={t("单独备份这个对话及其文件")} onClick={() => void downloadBackup(active.id)}><Download size={17} /></button><button className={'connection-button ' + (settings.mode === 'demo' ? 'demo-connection' : '')} onClick={() => setSettingsOpen(true)}><span className="status-dot" />{settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")}<Settings2 size={14} /></button></div>
++        <div className="topbar-actions"><TranslationButton />{splitActive && <SplitLayoutMenu share={chatShare} orientation={splitLayout.orientation} resolved={splitOrientation} onPreset={commitSplit} onOrientation={orientation => setSplitLayout(layout => ({ ...layout, orientation }))} />}<div className="reader-mode-actions">{!openDocument && reopenDocument && <button type="button" className="reader-mode-button" aria-label={t('展开文档与聊天并排阅读')} title={t('展开文档：{0}', [reopenDocument.name])} disabled={fileBusy || turnBusy} onClick={() => expandReader('split')}><Columns2 size={17} /><span>{t('展开文档')}</span></button>}<button type="button" className="reader-mode-button" aria-label={t('返回阅读模式')} title={t('返回阅读模式')} disabled={fileBusy || turnBusy} onClick={() => expandReader('focused')}><BookOpen size={17} /><span>{t('阅读模式')}</span></button></div><button className="icon-button" aria-label={t("备份当前对话")} title={t("单独备份这个对话及其文件")} onClick={() => void downloadBackup(active.id)}><Download size={17} /></button><button className={'connection-button ' + (settings.mode === 'demo' ? 'demo-connection' : '')} onClick={() => setSettingsOpen(true)}><span className="status-dot" />{settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")}<Settings2 size={14} /></button></div>
+       </header>
+-      <div className={'workspace-content ' + (openDocument ? 'with-reader' : '')}>
++      <div ref={setWorkspaceElement} className={'workspace-content ' + (openDocument ? 'with-reader' : '') + (splitActive ? ' split-active split-' + splitOrientation : '')} style={splitActive ? { '--chat-share': String(chatShare) } as CSSProperties : undefined}>
+       <div className="conversation-pane">
+       <ChatView key={active.id} visible={!readerFocused} fileGroups={activeFileGroups} filesLoading={library.loading} conversation={active} isRunning={mainBusyId === active.id} globallyBusy={mainBusyId !== null || modelSwitchBusy || fileBusy || turnBusy} turnDeleteDisabled={workspace.conversations.some(conversation => conversation.annotations.some(isAnnotationGenerating))} textReference={chatTextReference} onClearTextReference={() => setChatTextReference(null)} modelSwitchDisabled={modelSwitchBusy || mainBusyId !== null || turnBusy || active.annotations.some(isAnnotationGenerating)} onChooseModel={id => { void chooseModel(id).catch(e => notify(errorText(e))); }} onManageModels={() => setSettingsOpen(true)} settings={settings} openAnnotationId={openAnnotationId} onOpen={setOpenAnnotationId} onSend={(q, ids) => sendMain(active.id, q, ids, chatTextReference || undefined)} onDeleteTurn={id => removeTurn(active.id, id)} onDeleteTurns={ids => removeTurn(active.id, ids)} annotationChatRequest={chatAnnotationRequest} onAnnotationReferenceHandled={() => setChatAnnotationRequest(null)} onReferenceToChat={referenceAnnotationToChat} onStop={() => mainRequest.current?.controller.abort()} onRegenerate={id => regenerate(active.id, id)} onVersion={(messageId, versionId) => setVersion(active.id, messageId, versionId)} onCreate={a => addAnnotation(active.id, a)} onUpdate={(id, patch) => editAnnotation(active.id, id, patch)} onAsk={id => askAnnotation(active.id, id)} onReask={(id, action) => reaskAnnotation(active.id, id, action)} onStopAnnotation={id => annotationRequests.current.get(id)?.abort()} onDelete={id => removeAnnotation(active.id, id)} onNotify={notify} onUpload={() => uploadInput.current?.click()} onOpenDocument={id => { const document = active.documents?.find(d => d.id === id); if (document) openReaderReference({ conversationId: active.id, document }, 'split'); }} fileBusy={fileBusy} />
+       </div>
++      {splitActive && <ResizeHandle className={'split-handle split-handle-' + splitOrientation} orientation={splitOrientation === 'row' ? 'vertical' : 'horizontal'} label={t('调整聊天与文件的大小')} valueNow={chatShare * 100} onMove={moveSplit} onEnd={() => commitSplit(dragShare.current)} onReset={() => commitSplit(DEFAULT_SPLIT_LAYOUT[splitOrientation])} onStep={delta => commitSplit(chatShare + (splitOrientation === 'row' ? (rtl() ? -delta : delta) : -delta) * 0.02)} />}
+       {(openDocument || readerFocused) && <div className="document-pane">{openDocument ? <DocumentReader onReferenceToChat={referenceAnnotationToChat} figureSettings={settings} onFigureAsk={(id, image, profileId) => void askAnnotation(active.id, id, { image, profileId })} onFigureStrokes={(id, strokes) => { try { mutateConversation(active.id, c => updateFigureStrokes(c, id, strokes)); } catch (error) { notify(errorText(error)); } }} contextMode={contextMode} onContextMode={changeContextMode} onLocation={onReaderLocation} key={openDocument.id} modelLabel={settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")} onOpenModelSettings={() => setSettingsOpen(true)} onBackup={() => void downloadBackup(active.id)} focused={readerFocused} onOpenFile={chooseReaderFile} onToggleFocus={() => setReaderFocused(value => !value)} source={openDocument} conversationId={active.id} annotations={readerAnnotations} reservedColors={active.annotations.map(a => a.color)} openAnnotationId={openAnnotationId} onOpen={setOpenAnnotationId} onCreate={a => addAnnotation(active.id, a)} onUpdate={(id, patch) => editAnnotation(active.id, id, patch)} onAsk={id => askAnnotation(active.id, id)} onReask={(id, action) => reaskAnnotation(active.id, id, action)} onStop={id => annotationRequests.current.get(id)?.abort()} onDelete={id => removeAnnotation(active.id, id)} onNotify={notify} disabled={mainBusyId !== null || fileBusy || turnBusy} onClose={closeReader} /> : <ReaderHome menu={homeMenu} onDiscoverModels={() => { setSettingsIntent('discover'); setSettingsOpen(true); }} settings={settings} onChooseModel={id => { void chooseModel(id).catch(error => notify(errorText(error))); }} recent={library.recent} onSetRecentHidden={(selection, hide) => { if (!library.setRecentHidden(selection, hide)) notify(t('阅读列表整理仅在本次有效。')); }} conversations={workspace.conversations} busy={fileBusy || modelSwitchBusy || mainBusyId !== null || annotationRequests.current.size > 0} loading={library.loading} onOpenFile={chooseReaderFile} onOpenDocument={openLibraryDocument} onChat={() => setReaderFocused(false)} onSettings={() => setSettingsOpen(true)} />}</div>}
+       </div>
+     </main>
+diff --git a/outputs/client/src/components/SplitLayout.tsx b/outputs/client/src/components/SplitLayout.tsx
+new file mode 100644
+index 0000000..eb999ae
+--- /dev/null
++++ b/outputs/client/src/components/SplitLayout.tsx
+@@ -0,0 +1,105 @@
++// Local patch: VS Code-style pane resizing (drag a divider, double-click to reset) and a
++// topbar menu with reading-friendly presets.
++import { useEffect, useRef, useState } from 'react';
++import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
++import { Check, LayoutPanelLeft } from 'lucide-react';
++import { t } from '../i18n/locale';
++import { SPLIT_PRESETS, type ResolvedOrientation, type SplitOrientation } from '../domain/split-layout';
++
++type Point = { x: number; y: number };
++export interface ResizeHandleProps {
++  className: string;
++  /** Orientation of the divider line itself: "vertical" moves left/right, "horizontal" moves up/down. */
++  orientation: 'vertical' | 'horizontal';
++  label: string;
++  valueNow: number;
++  onMove: (point: Point) => void;
++  onEnd: () => void;
++  onReset: () => void;
++  /** -1 moves the divider left/up, +1 right/down; large steps are ±5. */
++  onStep: (delta: number) => void;
++}
++
++export function ResizeHandle({ className, orientation, label, valueNow, onMove, onEnd, onReset, onStep }: ResizeHandleProps) {
++  const dragging = useRef(false), frame = useRef(0), last = useRef<Point | null>(null);
++  const finish = (event: ReactPointerEvent<HTMLDivElement>) => {
++    if (!dragging.current) return;
++    dragging.current = false;
++    cancelAnimationFrame(frame.current); frame.current = 0;
++    if (last.current) onMove(last.current);
++    last.current = null;
++    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
++    document.body.classList.remove('pane-resizing', 'pane-resizing-row', 'pane-resizing-column');
++    onEnd();
++  };
++  const key = (event: ReactKeyboardEvent<HTMLDivElement>) => {
++    const back = orientation === 'vertical' ? 'ArrowLeft' : 'ArrowUp', forward = orientation === 'vertical' ? 'ArrowRight' : 'ArrowDown';
++    const size = event.shiftKey ? 5 : 1;
++    if (event.key === back) onStep(-size);
++    else if (event.key === forward) onStep(size);
++    else if (event.key === 'Enter' || event.key === 'Home') onReset();
++    else return;
++    event.preventDefault();
++  };
++  return <div
++    role="separator" tabIndex={0} aria-label={label} aria-orientation={orientation}
++    aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(valueNow)}
++    title={label + ' · ' + t('拖曳调整大小，双击还原')}
++    className={className}
++    onPointerDown={event => {
++      if (event.button !== 0) return;
++      event.preventDefault();
++      event.currentTarget.setPointerCapture(event.pointerId);
++      dragging.current = true;
++      document.body.classList.add('pane-resizing', orientation === 'vertical' ? 'pane-resizing-row' : 'pane-resizing-column');
++    }}
++    onPointerMove={event => {
++      if (!dragging.current) return;
++      last.current = { x: event.clientX, y: event.clientY };
++      if (!frame.current) frame.current = requestAnimationFrame(() => { frame.current = 0; if (last.current) onMove(last.current); });
++    }}
++    onPointerUp={finish} onPointerCancel={finish} onLostPointerCapture={finish}
++    onDoubleClick={onReset}
++    onKeyDown={key}
++  />;
++}
++
++export interface SplitLayoutMenuProps {
++  share: number;
++  orientation: SplitOrientation;
++  resolved: ResolvedOrientation;
++  onPreset: (share: number) => void;
++  onOrientation: (orientation: SplitOrientation) => void;
++}
++
++const ratio = (share: number) => `${Math.round(share * 10)}:${10 - Math.round(share * 10)}`;
++
++export function SplitLayoutMenu({ share, orientation, resolved, onPreset, onOrientation }: SplitLayoutMenuProps) {
++  const [open, setOpen] = useState(false);
++  const root = useRef<HTMLDivElement>(null);
++  useEffect(() => {
++    if (!open) return;
++    const outside = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
++    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setOpen(false); };
++    document.addEventListener('pointerdown', outside, true); document.addEventListener('keydown', escape);
++    return () => { document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape); };
++  }, [open]);
++  const orientations: { id: SplitOrientation; label: string }[] = [
++    { id: 'auto', label: t('自动（依窗口宽度）') },
++    { id: 'row', label: t('左右并排') },
++    { id: 'column', label: t('上下堆叠（文件在上）') },
++  ];
++  const item = (checked: boolean, label: string, onSelect: () => void, hint?: string) => <button type="button" role="menuitemradio" aria-checked={checked} className="split-menu-item" onClick={() => { onSelect(); setOpen(false); }}>
++    <span className="split-menu-check">{checked && <Check size={14} />}</span><span>{label}</span>{hint && <small>{hint}</small>}
++  </button>;
++  return <div className="split-menu" ref={root}>
++    <button type="button" className="reader-mode-button split-menu-trigger" aria-haspopup="menu" aria-expanded={open} title={t('调整聊天与文件的版面')} onClick={() => setOpen(value => !value)}><LayoutPanelLeft size={17} /><span>{t('版面')}</span></button>
++    {open && <div className="split-menu-popover" role="menu" aria-label={t('版面')}>
++      <div className="split-menu-heading">{t('比例（聊天 : 文件）')}</div>
++      {SPLIT_PRESETS.map(preset => item(Math.abs(preset.chat - share) < 0.01, t(preset.label), () => onPreset(preset.chat), ratio(preset.chat)))}
++      <div className="split-menu-heading">{t('排列')}</div>
++      {orientations.map(option => item(option.id === orientation, option.label, () => onOrientation(option.id), option.id === 'auto' ? (resolved === 'row' ? t('目前左右') : t('目前上下')) : undefined))}
++      <p className="split-menu-hint">{t('拖曳分隔线可自由调整，双击分隔线还原预设。')}</p>
++    </div>}
++  </div>;
++}
+diff --git a/outputs/client/src/domain/split-layout.ts b/outputs/client/src/domain/split-layout.ts
+new file mode 100644
+index 0000000..8933e0a
+--- /dev/null
++++ b/outputs/client/src/domain/split-layout.ts
+@@ -0,0 +1,68 @@
++// Local patch: VS Code-style resizable panes. The chat / document split and the sidebar width
++// can be dragged; every pane keeps a minimum size so the outer window bounds what is possible.
++export type SplitOrientation = 'auto' | 'row' | 'column';
++export type ResolvedOrientation = 'row' | 'column';
++export interface SplitLayout {
++  /** Chat share of the workspace when chat and document sit side by side. */
++  row: number;
++  /** Chat share of the workspace when the document is stacked above the chat. */
++  column: number;
++  orientation: SplitOrientation;
++  sidebar: number;
++}
++export const DEFAULT_SPLIT_LAYOUT: SplitLayout = { row: 0.42, column: 0.45, orientation: 'auto', sidebar: 254 };
++export const SPLIT_PRESETS = [
++  { id: 'reading', label: '阅读为主', chat: 0.3 },
++  { id: 'balanced', label: '平衡', chat: 0.42 },
++  { id: 'even', label: '对半', chat: 0.5 },
++  { id: 'chat', label: '对话为主', chat: 0.6 },
++] as const;
++/** Minimum pane sizes in CSS pixels; styles.css uses the same numbers. A stacked chat needs room for the composer plus a few lines. */
++export const PANE_MIN = { chatWidth: 320, documentWidth: 420, chatHeight: 300, documentHeight: 260 };
++export const SIDEBAR_RANGE = { min: 200, max: 420 };
++export const HANDLE_SIZE = 9;
++/** Below this workspace width the panes cannot sit side by side, so "auto" stacks them. */
++export const AUTO_ROW_MIN_WIDTH = PANE_MIN.chatWidth + PANE_MIN.documentWidth + HANDLE_SIZE + 40;
++
++export function resolveOrientation(orientation: SplitOrientation, workspaceWidth: number): ResolvedOrientation {
++  if (orientation !== 'auto') return orientation;
++  return workspaceWidth >= AUTO_ROW_MIN_WIDTH ? 'row' : 'column';
++}
++
++/** Keeps both panes at least their minimum size; if the space cannot hold both, splits it in proportion to the minimums. */
++export function clampChatShare(share: number, total: number, orientation: ResolvedOrientation) {
++  const chatMin = orientation === 'row' ? PANE_MIN.chatWidth : PANE_MIN.chatHeight;
++  const documentMin = orientation === 'row' ? PANE_MIN.documentWidth : PANE_MIN.documentHeight;
++  const room = total - HANDLE_SIZE;
++  if (!Number.isFinite(share)) share = orientation === 'row' ? DEFAULT_SPLIT_LAYOUT.row : DEFAULT_SPLIT_LAYOUT.column;
++  if (!(room > 0)) return Math.min(0.9, Math.max(0.1, share));
++  if (chatMin + documentMin >= room) return chatMin / (chatMin + documentMin);
++  return Math.min(1 - documentMin / room, Math.max(chatMin / room, share));
++}
++
++export function clampSidebar(width: number) {
++  if (!Number.isFinite(width)) return DEFAULT_SPLIT_LAYOUT.sidebar;
++  return Math.round(Math.min(SIDEBAR_RANGE.max, Math.max(SIDEBAR_RANGE.min, width)));
++}
++
++/** Pointer position → chat share. In column mode the chat is the bottom pane. */
++export function shareFromPointer(rect: { left: number; top: number; width: number; height: number }, point: { x: number; y: number }, orientation: ResolvedOrientation) {
++  const share = orientation === 'row'
++    ? (point.x - rect.left - HANDLE_SIZE / 2) / Math.max(1, rect.width - HANDLE_SIZE)
++    : (rect.top + rect.height - point.y - HANDLE_SIZE / 2) / Math.max(1, rect.height - HANDLE_SIZE);
++  return clampChatShare(share, orientation === 'row' ? rect.width : rect.height, orientation);
++}
++
++export function parseSplitLayout(raw: string | null | undefined): SplitLayout {
++  try {
++    const value = raw ? JSON.parse(raw) : null;
++    if (!value || typeof value !== 'object') return { ...DEFAULT_SPLIT_LAYOUT };
++    const share = (input: unknown, fallback: number) => typeof input === 'number' && input > 0.05 && input < 0.95 ? input : fallback;
++    return {
++      row: share(value.row, DEFAULT_SPLIT_LAYOUT.row),
++      column: share(value.column, DEFAULT_SPLIT_LAYOUT.column),
++      orientation: value.orientation === 'row' || value.orientation === 'column' ? value.orientation : 'auto',
++      sidebar: typeof value.sidebar === 'number' ? clampSidebar(value.sidebar) : DEFAULT_SPLIT_LAYOUT.sidebar,
++    };
++  } catch { return { ...DEFAULT_SPLIT_LAYOUT }; }
++}
+diff --git a/outputs/client/src/i18n/messages.ts b/outputs/client/src/i18n/messages.ts
+index 00e153c..3dcc340 100644
+--- a/outputs/client/src/i18n/messages.ts
++++ b/outputs/client/src/i18n/messages.ts
+@@ -3,6 +3,23 @@ export const english: Record<string, string> = {
+   "收起侧边栏": "Collapse sidebar",
+   "上游 {0}": "upstream {0}",
+   "展开侧边栏": "Expand sidebar",
++  "拖曳调整大小，双击还原": "Drag to resize, double-click to reset",
++  "自动（依窗口宽度）": "Auto (by window width)",
++  "左右并排": "Side by side",
++  "上下堆叠（文件在上）": "Stacked (document on top)",
++  "调整聊天与文件的版面": "Adjust the chat and document layout",
++  "版面": "Layout",
++  "比例（聊天 : 文件）": "Ratio (chat : document)",
++  "排列": "Arrangement",
++  "目前左右": "now side by side",
++  "目前上下": "now stacked",
++  "拖曳分隔线可自由调整，双击分隔线还原预设。": "Drag a divider to resize freely; double-click it to restore the default.",
++  "阅读为主": "Reading first",
++  "平衡": "Balanced",
++  "对半": "Half and half",
++  "对话为主": "Chat first",
++  "调整侧边栏宽度": "Resize sidebar",
++  "调整聊天与文件的大小": "Resize chat and document",
+   "删除这份备份": "Delete this backup",
+   "删除 {0} 的备份": "Delete the backup from {0}",
+   "删除这份备份？": "Delete this backup?",
+diff --git a/outputs/client/src/i18n/traditional.ts b/outputs/client/src/i18n/traditional.ts
+index aa62b02..d3fbc60 100644
+--- a/outputs/client/src/i18n/traditional.ts
++++ b/outputs/client/src/i18n/traditional.ts
+@@ -3,6 +3,23 @@ export const traditional: Record<string, string> = {
+   "收起侧边栏": "收合側邊欄",
+   "上游 {0}": "上游 {0}",
+   "展开侧边栏": "展開側邊欄",
++  "拖曳调整大小，双击还原": "拖曳調整大小，按兩下還原",
++  "自动（依窗口宽度）": "自動（依視窗寬度）",
++  "左右并排": "左右並排",
++  "上下堆叠（文件在上）": "上下堆疊（文件在上）",
++  "调整聊天与文件的版面": "調整聊天與文件的版面",
++  "版面": "版面",
++  "比例（聊天 : 文件）": "比例（聊天 : 文件）",
++  "排列": "排列",
++  "目前左右": "目前左右",
++  "目前上下": "目前上下",
++  "拖曳分隔线可自由调整，双击分隔线还原预设。": "拖曳分隔線可自由調整，按兩下分隔線還原預設。",
++  "阅读为主": "閱讀為主",
++  "平衡": "平衡",
++  "对半": "對半",
++  "对话为主": "對話為主",
++  "调整侧边栏宽度": "調整側邊欄寬度",
++  "调整聊天与文件的大小": "調整聊天與文件的大小",
+   "删除这份备份": "刪除此備份",
+   "删除 {0} 的备份": "刪除 {0} 的備份",
+   "删除这份备份？": "刪除此備份？",
+diff --git a/outputs/client/src/styles.css b/outputs/client/src/styles.css
+index 585a4ca..88ad7e7 100644
+--- a/outputs/client/src/styles.css
++++ b/outputs/client/src/styles.css
+@@ -421,3 +421,34 @@ html[dir=rtl] .reader-navigation { direction: rtl; }
+ .sidebar-toggle { flex-shrink: 0; margin-right: 6px; }
+ @media (min-width: 761px) { .sidebar.sidebar-collapsed { display: none; } }
+ @media (max-width: 760px) { .sidebar-toggle { display: none; } }
++
++/* Local patch: VS Code-style resizable panes. Minimum sizes match PANE_MIN in domain/split-layout.ts. */
++.app-shell.chat-open .workspace-content.split-active > .conversation-pane { flex: 0 1 calc((100% - 9px) * var(--chat-share, .42)); max-width: none; min-width: 320px; min-height: 0; position: relative; inset: auto; z-index: auto; }
++.app-shell.chat-open .workspace-content.split-active > .document-pane { flex: 1 1 0; min-width: 420px; min-height: 0; position: relative; inset: auto; z-index: auto; padding: 14px 16px 16px 0; }
++.app-shell.chat-open .workspace-content.split-column { flex-direction: column-reverse; }
++.app-shell.chat-open .workspace-content.split-column > .conversation-pane { min-width: 0; min-height: 300px; }
++.app-shell.chat-open .workspace-content.split-column > .document-pane { min-width: 0; min-height: 260px; padding: 12px 16px 0; }
++.split-handle, .sidebar-resize { flex: 0 0 9px; position: relative; z-index: 25; touch-action: none; outline: none; }
++.split-handle-row, .sidebar-resize { cursor: col-resize; }
++.split-handle-column { cursor: row-resize; }
++.split-handle::after, .sidebar-resize::after { content: ''; position: absolute; background: transparent; transition: background-color .1s ease .15s; }
++.split-handle-row::after, .sidebar-resize::after { top: 0; bottom: 0; left: 3px; width: 3px; }
++.split-handle-column::after { left: 0; right: 0; top: 3px; height: 3px; }
++.split-handle:hover::after, .split-handle:focus-visible::after, .sidebar-resize:hover::after, .sidebar-resize:focus-visible::after, body.pane-resizing .split-handle::after { background: var(--ls-accent); }
++.sidebar-resize { position: absolute; top: 0; bottom: 0; right: -5px; width: 9px; }
++@media (min-width: 761px) { .sidebar { position: relative; } .sidebar.sidebar-sized { width: var(--sidebar-width); flex-basis: var(--sidebar-width); } }
++@media (max-width: 760px) { .sidebar-resize { display: none; } }
++body.pane-resizing { user-select: none; }
++body.pane-resizing-row, body.pane-resizing-row * { cursor: col-resize !important; }
++body.pane-resizing-column, body.pane-resizing-column * { cursor: row-resize !important; }
++body.pane-resizing iframe, body.pane-resizing canvas { pointer-events: none; }
++@media (prefers-reduced-motion: reduce) { .split-handle::after, .sidebar-resize::after { transition: none; } }
++.split-menu { position: relative; flex: none; }
++.split-menu-trigger { border: 1px solid var(--ls-border); border-radius: 7px; background: var(--ls-panel); }
++.split-menu-popover { position: absolute; top: calc(100% + 6px); right: 0; z-index: 60; min-width: 236px; padding: 6px; border: 1px solid var(--ls-border); border-radius: 9px; background: var(--ls-panel); box-shadow: 0 10px 30px #0000001f; }
++.split-menu-heading { padding: 7px 8px 4px; font-size: 10px; color: var(--ls-muted); }
++.split-menu-item { display: flex; align-items: center; gap: 6px; width: 100%; padding: 7px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--ls-text); font: inherit; font-size: 12px; text-align: start; cursor: pointer; }
++.split-menu-item:hover, .split-menu-item:focus-visible { background: var(--ls-surface); }
++.split-menu-item > small { margin-inline-start: auto; color: var(--ls-muted); font-size: 10px; }
++.split-menu-check { display: inline-flex; width: 14px; color: var(--ls-accent); }
++.split-menu-hint { margin: 6px 8px 4px; padding-top: 7px; border-top: 1px solid var(--ls-border); font-size: 10px; color: var(--ls-muted); line-height: 1.6; }
+diff --git a/outputs/client/tests/desktop-close.test.ts b/outputs/client/tests/desktop-close.test.ts
+index 744025f..afe4fa9 100644
+--- a/outputs/client/tests/desktop-close.test.ts
++++ b/outputs/client/tests/desktop-close.test.ts
+@@ -106,3 +106,16 @@ test('隔离预载桥等待异步保存，传播失败和取消通知，清理
+   dispose(); assert.equal(ipc.listenerCount('learn:prepare-close'), 0); assert.equal(ipc.listenerCount('learn:cancel-close'), 0);
+   assert.equal(sent.at(-1)![0], 'learn:not-ready');
+ });
++
++test('close-time save failures record a lifecycle reason without content', async () => {
++  const entries: string[] = [], handlers = new Map<string, Function>();
++  const ipc = Object.assign(new EventEmitter(), { handle: (name: string, handler: Function) => handlers.set(name, handler), removeHandler: (name: string) => handlers.delete(name) });
++  const frame = { url: 'http://127.0.0.1:4327/' }, contents = { mainFrame: frame, send() {} }, event = { sender: contents, senderFrame: frame };
++  const bridge = installDesktopBridge({ ipcMain: ipc, window: { webContents: contents }, timeoutMs: 20, isLocalPage: (url: string) => url.startsWith('http://127.0.0.1:4327/'), backupStore: {}, log: (phase: string, details: { reason: string }) => entries.push(phase + ':' + details.reason) });
++  assert.equal(await bridge.waitForSave(), false);
++  ipc.emit('learn:ready', { ...event, senderFrame: { url: frame.url } });
++  ipc.emit('learn:ready', event);
++  assert.equal(await bridge.waitForSave(), false);
++  assert.deepEqual(entries, ['close-save:renderer-not-ready', 'ipc-untrusted:ready', 'close-save:timeout']);
++  bridge.dispose();
++});
+diff --git a/outputs/client/tests/split-layout.test.ts b/outputs/client/tests/split-layout.test.ts
+new file mode 100644
+index 0000000..846d0d2
+--- /dev/null
++++ b/outputs/client/tests/split-layout.test.ts
+@@ -0,0 +1,38 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { AUTO_ROW_MIN_WIDTH, DEFAULT_SPLIT_LAYOUT, HANDLE_SIZE, PANE_MIN, SIDEBAR_RANGE, clampChatShare, clampSidebar, parseSplitLayout, resolveOrientation, shareFromPointer } from '../src/domain/split-layout';
++
++test('auto orientation stacks the panes only when the workspace cannot hold both side by side', () => {
++  assert.equal(resolveOrientation('auto', 1600), 'row');
++  assert.equal(resolveOrientation('auto', AUTO_ROW_MIN_WIDTH - 1), 'column');
++  assert.equal(resolveOrientation('row', 300), 'row');
++  assert.equal(resolveOrientation('column', 3000), 'column');
++});
++
++test('the chat share keeps both panes at their minimum size', () => {
++  const total = 1600, room = total - HANDLE_SIZE;
++  assert.equal(clampChatShare(0.5, total, 'row'), 0.5);
++  assert.equal(clampChatShare(0.01, total, 'row'), PANE_MIN.chatWidth / room);
++  assert.equal(clampChatShare(0.99, total, 'row'), 1 - PANE_MIN.documentWidth / room);
++  assert.equal(clampChatShare(0.99, 900, 'column'), 1 - PANE_MIN.documentHeight / (900 - HANDLE_SIZE));
++  const cramped = clampChatShare(0.9, 500, 'row');
++  assert.equal(cramped, PANE_MIN.chatWidth / (PANE_MIN.chatWidth + PANE_MIN.documentWidth));
++  assert.equal(clampChatShare(Number.NaN, total, 'row'), DEFAULT_SPLIT_LAYOUT.row);
++});
++
++test('pointer position maps to the chat share; in stacked mode the chat is the bottom pane', () => {
++  const rect = { left: 100, top: 50, width: 1009, height: 809 };
++  assert.ok(Math.abs(shareFromPointer(rect, { x: 100 + 4.5 + 500, y: 0 }, 'row') - 0.5) < 1e-9);
++  assert.ok(Math.abs(shareFromPointer(rect, { x: 0, y: 50 + 809 - 4.5 - 320 }, 'column') - 0.4) < 1e-9);
++  assert.equal(shareFromPointer(rect, { x: -500, y: 0 }, 'row'), PANE_MIN.chatWidth / (rect.width - HANDLE_SIZE));
++});
++
++test('sidebar width and stored layouts are validated', () => {
++  assert.equal(clampSidebar(10), SIDEBAR_RANGE.min);
++  assert.equal(clampSidebar(9999), SIDEBAR_RANGE.max);
++  assert.equal(clampSidebar(300.6), 301);
++  assert.deepEqual(parseSplitLayout(null), DEFAULT_SPLIT_LAYOUT);
++  assert.deepEqual(parseSplitLayout('{broken'), DEFAULT_SPLIT_LAYOUT);
++  assert.deepEqual(parseSplitLayout(JSON.stringify({ row: 0.3, column: 2, orientation: 'diagonal', sidebar: 5000 })), { row: 0.3, column: DEFAULT_SPLIT_LAYOUT.column, orientation: 'auto', sidebar: SIDEBAR_RANGE.max });
++  assert.deepEqual(parseSplitLayout(JSON.stringify({ row: 0.55, column: 0.35, orientation: 'column', sidebar: 280 })), { row: 0.55, column: 0.35, orientation: 'column', sidebar: 280 });
++});
+-- 
+2.56.0.windows.4
+
