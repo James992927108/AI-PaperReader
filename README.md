@@ -34,7 +34,7 @@ Eatastar 已內建兩組本機 Ollama 連線（首頁「AI / API 連線」下拉
 ### 9B 模型全部放上 GPU（`num_gpu 99`）
 
 Ollama 估算 VRAM 偏保守，預設只把 33 層中的 31 層放上 GPU，剩下 2 層用 CPU 跑。兩個 9B 模型已在 Modelfile 加上 `PARAMETER num_gpu 99`，強制全部 33 層放上 GPU。
-實測（RTX PRO 2000 Laptop，8 GB）：生成 38.7 → 42.8 tok/s，讀取 prompt 104 → 174 tok/s，模型佔 5.4 GiB，約剩 1.4 GB VRAM。
+實測（RTX PRO 2000 Laptop，8 GB）：生成 38.7 → 42.8 tok/s，讀取 prompt 104 → 174 tok/s，模型佔 5.4 GiB，約剩 1.4 GB VRAM（16k context 時；改成 64k 後剩約 360 MB，見下方「GPU 與共用 GPU 記憶體」）。
 
 - 代價：VRAM 不夠時不會退回 CPU，而是直接載入失敗。同時跑其他吃 GPU 的程式時要注意
 - 重新下載模型或重建別名後要再加一次：
@@ -73,7 +73,7 @@ Ollama 估算 VRAM 偏保守，預設只把 33 層中的 31 層放上 GPU，剩�
 | repo | branch | 修改內容 |
 |---|---|---|
 | `src\pdfmathtranslate` | `local/ollama-no-think` | `pdf2zh/translator.py`：Ollama 請求加 `think=False`。沒有這個修改，qwen3.5 每段都會先思考數千 token，2 頁卡 15 分鐘以上 |
-| `src\eatastar` | `local/ollama-nothink-alias` | ① `desktop/model-network.cjs`：模型名稱含 `nothink` 時，請求加 `reasoning_effort: "none"`<br>② 介面預設繁體中文；回答與劃詞翻譯 prompt 加上台灣用語<br>③ `desktop/profile-store.cjs`：沒有存過設定時，預設帶入兩組本機 Ollama 連線<br>④ 繁中介面「這里／那里」改為「這裡／那裡」<br>⑤ `desktop/local-ollama.cjs`：開啟時依 `config\ollama.json` 在背景啟動 Ollama，關閉時停止<br>⑥ 左側欄可收合（頂列左側按鈕或 Ctrl+B），狀態會記住<br>⑦ `src/domain/document-context.ts`：PDF 內容以估算 token 控制在 16k context 內；問題與文件沒有共同字詞時改送各頁開頭概覽<br>⑧ 自訂版本號 v1.x（`package.json` 的 `upstreamVersion` 記上游版本）<br>⑨ `src/domain/split-layout.ts`、`src/components/SplitLayout.tsx`：聊天／文件分隔線與側邊欄可拖曳，「版面」選單有 3:7／4:6／5:5／6:4 與自動／左右／上下；各窗格有最小尺寸<br>⑩ `desktop/main.cjs`、`desktop/desktop-bridge.cjs`：結束對話框與選單跟隨介面語言（語言存在 `data\MarginChat\interface-locale.txt`，預設 zh-TW）；關閉時儲存未確認的原因寫入 `data\MarginChat\logs\startup.log`<br>⑪ 資安（v1.1.3）：`src/components/MathMarkdown.tsx` 模型回答不載入任何圖片，`desktop/main.cjs` CSP 拿掉 `img-src https:`，以防 prompt injection 透過圖片網址外洩內容；Electron 44.9.1、KaTeX 0.18.2（`pnpm-workspace.yaml` 加了 override） |
+| `src\eatastar` | `local/ollama-nothink-alias` | ① `desktop/model-network.cjs`：模型名稱含 `nothink` 時，請求加 `reasoning_effort: "none"`<br>② 介面預設繁體中文；回答與劃詞翻譯 prompt 加上台灣用語<br>③ `desktop/profile-store.cjs`：沒有存過設定時，預設帶入兩組本機 Ollama 連線<br>④ 繁中介面「這里／那里」改為「這裡／那裡」<br>⑤ `desktop/local-ollama.cjs`：開啟時依 `config\ollama.json` 在背景啟動 Ollama，關閉時停止<br>⑥ 左側欄可收合（頂列左側按鈕或 Ctrl+B），狀態會記住<br>⑦ `src/domain/document-context.ts`：PDF 內容以估算 token 控制在 64k context 內（全文上限 40k token，超過改送相關段落 24k token）；問題與文件沒有共同字詞時改送各頁開頭概覽<br>⑧ 自訂版本號 v1.x（`package.json` 的 `upstreamVersion` 記上游版本）<br>⑨ `src/domain/split-layout.ts`、`src/components/SplitLayout.tsx`：聊天／文件分隔線與側邊欄可拖曳，「版面」選單有 3:7／4:6／5:5／6:4 與自動／左右／上下；各窗格有最小尺寸<br>⑩ `desktop/main.cjs`、`desktop/desktop-bridge.cjs`：結束對話框與選單跟隨介面語言（語言存在 `data\MarginChat\interface-locale.txt`，預設 zh-TW）；關閉時儲存未確認的原因寫入 `data\MarginChat\logs\startup.log`<br>⑪ 資安（v1.1.3）：`src/components/MathMarkdown.tsx` 模型回答不載入任何圖片，`desktop/main.cjs` CSP 拿掉 `img-src https:`，以防 prompt injection 透過圖片網址外洩內容；Electron 44.9.1、KaTeX 0.18.2（`pnpm-workspace.yaml` 加了 override） |
 
 ## 版本號（本機自訂，與上游無關）
 
@@ -106,7 +106,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build-eatastar.ps1 -Bump minor 
 
 ## GPU 與共用 GPU 記憶體
 
-- 專用 VRAM 8 GB，Ollama 偵測到可用約 6.9 GB。`qwen3.5:9b` 配 16k context 時是 **85% GPU / 15% CPU**；`4b` 是 100% GPU。
+- 專用 VRAM 8 GB，Ollama 偵測到可用約 6.9 GB。9B 模型加了 `num_gpu 99`，配 64k context 時 **100% GPU**：模型 6.4 GiB，VRAM 只剩約 360 MB。`4b` 是 100% GPU。
+- 64k context 實測：47k token 的 prompt 讀取 28.5 秒（1647 tok/s），生成 34.8 tok/s。同一份文件追問時 Ollama 會沿用前面算好的 KV cache，不會每次重讀。
 - 工作管理員的「共用 GPU 記憶體」是系統 RAM 透過 PCIe 借給 GPU 用，頻寬遠低於 VRAM。Ollama 自己會把放不下的層交給 CPU 跑，這比讓 GPU 經 PCIe 讀共用記憶體快，所以不必刻意使用共用記憶體。
 - 建議在 NVIDIA 控制面板 → 管理 3D 設定 → 程式設定 → 加入 `apps\ollama\ollama.exe` →「CUDA - 系統記憶體後援原則」設為「偏好無系統記憶體後援」，避免 VRAM 被其他程式佔走時，驅動程式偷偷把模型搬到共用記憶體而突然變慢。
 - Ollama 設定集中在 `config\ollama.json`（執行檔、模型位置、context 長度、flash attention、`q8_0` KV cache、停用雲端模型）。Eatastar 自動啟動 Ollama 與 `scripts\env.ps1` 讀的是同一份。`q8_0` KV cache 讓 KV cache 少佔一半 VRAM。

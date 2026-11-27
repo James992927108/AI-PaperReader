@@ -1,0 +1,87 @@
+From ef2364e648a32baafa231a6ecf4018b6e485e34a Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 10:03:54 +0800
+Subject: [PATCH] Size document context for a 64k local model (v1.2.0)
+
+The local Ollama now runs with a 64k-token context (all 33 layers on the GPU).
+Full text is sent up to 40k estimated tokens; longer documents get relevant
+passages within 24k tokens. The rest holds the system prompt, history and answer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/package.json                   | 6 +++---
+ outputs/client/src/domain/document-context.ts | 8 +++++---
+ outputs/client/tests/document-context.test.ts | 6 +++---
+ 3 files changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/outputs/client/package.json b/outputs/client/package.json
+index 9e1a3fa..e6a2d90 100644
+--- a/outputs/client/package.json
++++ b/outputs/client/package.json
+@@ -1,8 +1,8 @@
+ {
+   "name": "ai-embedded-paper-pdf-reader-client",
+-  "version": "1.1.3",
++  "version": "1.2.0",
+   "upstreamVersion": "0.1.45",
+-  "buildId": "20261127.4",
++  "buildId": "20261127.5",
+   "private": true,
+   "license": "MIT",
+   "type": "module",
+@@ -45,5 +45,5 @@
+     "typescript": "7.0.2",
+     "vite": "8.3.4"
+   },
+-  "buildTime": "2026-11-27T01:41:41.481Z"
++  "buildTime": "2026-11-27T02:02:47.340Z"
+ }
+diff --git a/outputs/client/src/domain/document-context.ts b/outputs/client/src/domain/document-context.ts
+index af4037e..d48695b 100644
+--- a/outputs/client/src/domain/document-context.ts
++++ b/outputs/client/src/domain/document-context.ts
+@@ -5,13 +5,15 @@ import { BoundedCache } from './bounded-cache';
+ export type DocumentContextMode = 'auto' | 'full' | 'relevant';
+ export interface DocumentContextOptions { mode?: DocumentContextMode; query?: string; annotation?: Pick<Annotation, 'messageId' | 'versionId' | 'quote'>; location?: { documentId: string; pageNumber: number } }
+ export const RELEVANT_CHARACTER_BUDGET = 24_000;
+-// Local patch: the local model runs with a 16k-token context, so limits are measured in
++// Local patch: the local model runs with a 64k-token context (config/ollama.json), so limits are measured in
+ // estimated tokens (CJK ≈ 1 token per character, other text ≈ 3.5 characters per token),
+ // not in file bytes (images inflate PDFs) or raw characters (a Chinese page costs ~3x more).
+ const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+ export function estimateTokens(text: string) { const cjk = text.match(CJK)?.length || 0; return Math.ceil(cjk + (text.length - cjk) / 3.5); }
+-export const FULL_TEXT_TOKEN_LIMIT = 8_000;
+-export const RELEVANT_TOKEN_BUDGET = 6_000;
++// Up to 40k tokens of document; the rest of the 64k context holds the system prompt, chat
++// history and the answer.
++export const FULL_TEXT_TOKEN_LIMIT = 40_000;
++export const RELEVANT_TOKEN_BUDGET = 24_000;
+ const fullCache = new BoundedCache<DocumentAttachment, InputMessage>(8 * 1024 * 1024, 4);
+ interface Chunk { page: number; start: number; text: string; tokens: Map<string, number> }
+ const indexes = new BoundedCache<DocumentAttachment, Chunk[]>(16 * 1024 * 1024, 3);
+diff --git a/outputs/client/tests/document-context.test.ts b/outputs/client/tests/document-context.test.ts
+index 8cb6deb..da34602 100644
+--- a/outputs/client/tests/document-context.test.ts
++++ b/outputs/client/tests/document-context.test.ts
+@@ -46,15 +46,15 @@ test('a question sharing no words with the document gets an overview spread acro
+ test('automatic scope is decided by estimated tokens, not file bytes', () => {
+   const { document } = fixture(3);
+   assert.equal(usesRelevantContext({ ...document, size: 40 * 1024 * 1024 }), false); // a picture-heavy PDF with little text stays full-text
+-  const chinese = { ...document, pages: document.pages.map(page => ({ ...page, text: '中文内容'.repeat(1000) })) };
+-  assert.equal(usesRelevantContext(chinese), true); // 12k CJK characters exceed the local model's full-text limit
++  const chinese = { ...document, pages: document.pages.map(page => ({ ...page, text: '中文内容'.repeat(4000) })) };
++  assert.equal(usesRelevantContext(chinese), true); // 48k CJK characters exceed the local model's full-text limit
+ });
+ 
+ test('explicit full-text mode rejects oversized requests with a remedy instead of silently truncating', () => {
+   const { conversation, document } = fixture(3);
+   document.pages = document.pages.map(page => ({ ...page, text: 'Synthetic paragraph. '.repeat(40000) }));
+   assert.throws(() => buildMainContext(conversation, '', { mode: 'full' }), /选择按需引用/);
+-  assert.ok(buildMainContext(conversation, '', { mode: 'auto' })[0].content.length < 25000);
++  assert.ok(estimateTokens(buildMainContext(conversation, '', { mode: 'auto' })[0].content) < RELEVANT_TOKEN_BUDGET * 1.1);
+ });
+ test('annotation retries preserve the original excerpts, question, page and system prompt after settings change and restart', () => {
+   const { conversation, document } = fixture(), page = document.pages[209];
+-- 
+2.56.0.windows.4
+

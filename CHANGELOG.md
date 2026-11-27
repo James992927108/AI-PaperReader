@@ -1,5 +1,9 @@
 # Eatastar 本機版本紀錄
 
+## v1.2.0 — 2026-11-27（build 20261127.5，上游 0.1.45）
+
+- context 拉到 64K：Ollama OLLAMA_CONTEXT_LENGTH 65536；文件全文上限 40k token、相關段落 24k token；9B 模型 num_gpu 99 全部在 GPU
+
 ## v1.1.3 — 2026-11-27（build 20261127.4，上游 0.1.45）
 
 - 資安修正：模型回答不再載入遠端圖片、CSP 移除 img-src https:（防 prompt injection 外洩）；Electron 44.9.1、KaTeX 0.18.2
