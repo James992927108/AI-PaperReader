@@ -1,0 +1,33 @@
+From fd3ee76194c613387727541aca38bb4150b11e23 Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 11:35:58 +0800
+Subject: [PATCH] Build v1.4.0 with review fixes
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/package.json | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/outputs/client/package.json b/outputs/client/package.json
+index bf2109d..16efd12 100644
+--- a/outputs/client/package.json
++++ b/outputs/client/package.json
+@@ -2,7 +2,7 @@
+   "name": "ai-embedded-paper-pdf-reader-client",
+   "version": "1.4.0",
+   "upstreamVersion": "0.1.45",
+-  "buildId": "20261127.9",
++  "buildId": "20261127.10",
+   "private": true,
+   "license": "MIT",
+   "type": "module",
+@@ -45,5 +45,5 @@
+     "typescript": "7.0.2",
+     "vite": "8.3.4"
+   },
+-  "buildTime": "2026-11-27T03:20:22.860Z"
++  "buildTime": "2026-11-27T03:32:25.412Z"
+ }
+-- 
+2.56.0.windows.4
+

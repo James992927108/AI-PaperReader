@@ -1,0 +1,418 @@
+From 5a9e9377346e51883ecc65a19f500407726f7fb9 Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 11:32:17 +0800
+Subject: [PATCH] Page translation: review fixes
+
+- A store error while recording a batch no longer escapes as an unhandled
+  rejection (which quit the reader without saving) or wedges the controller.
+- A worker that exits before it is ready counts as a crash, so a broken
+  setup stops respawning Python on every page turn.
+- New idle(hash): the reader tells the main process when nobody wants pages
+  of a document (closed, switched away, background off, mostly Chinese).
+- Batch files hold only their own pages; readPage returns the page number
+  inside the batch file.
+- After the translator stopped, the switch offers a retry.
+- Toggling original/translation keeps the reading position in continuous view.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/desktop-bridge.cjs     |  8 ++-
+ .../client/desktop/page-translation-store.cjs | 10 ++--
+ outputs/client/desktop/page-translation.cjs   | 46 +++++++++-----
+ outputs/client/desktop/preload.cjs            |  1 +
+ outputs/client/src/adapters/desktop.ts        |  3 +-
+ .../client/src/components/DocumentReader.tsx  | 21 +++++--
+ .../src/components/PageTranslationSwitch.tsx  |  2 +-
+ .../tests/page-translation-bridge.test.ts     | 11 ++++
+ .../tests/page-translation-reader.test.ts     |  6 ++
+ .../tests/page-translation-store.test.ts      |  5 +-
+ outputs/client/tests/page-translation.test.ts | 60 ++++++++++++++++++-
+ 11 files changed, 144 insertions(+), 29 deletions(-)
+
+diff --git a/outputs/client/desktop/desktop-bridge.cjs b/outputs/client/desktop/desktop-bridge.cjs
+index 93b6d56..0a87dd6 100644
+--- a/outputs/client/desktop/desktop-bridge.cjs
++++ b/outputs/client/desktop/desktop-bridge.cjs
+@@ -4,7 +4,7 @@ const { randomUUID } = require('node:crypto');
+ // indexes; paths and worker arguments stay in the main process.
+ const PAGE_TRANSLATION_HASH = /^[a-f0-9]{64}$/;
+ const PAGE_TRANSLATION_MAX_BYTES = 150 * 1024 * 1024;
+-const PAGE_TRANSLATION_CHANNELS = ['open', 'page', 'retry', 'read'];
++const PAGE_TRANSLATION_CHANNELS = ['open', 'page', 'retry', 'read', 'idle'];
+ 
+ function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, pageTranslation = null, timeoutMs = 15000, onLocale = () => {}, log = () => {} }) {
+   let ready = false;
+@@ -58,6 +58,12 @@ function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, pageT
+       pageTranslation.setPage(hash, page, { auto: value.auto });
+     });
+     ipcMain.handle('learn:pt-retry', (event, value) => { const { hash, page } = pageRequest(event, value); pageTranslation.retry(hash, page); });
++    ipcMain.handle('learn:pt-idle', (event, value) => {
++      if (!trusted(event)) throw new Error('此页面无法使用页面翻译。');
++      const hash = value?.hash;
++      if (typeof hash !== 'string' || !PAGE_TRANSLATION_HASH.test(hash) || !pageCounts.has(hash)) throw new Error('页面翻译请求不正确。');
++      pageTranslation.idle(hash);
++    });
+     ipcMain.handle('learn:pt-read', (event, value) => { const { hash, page } = pageRequest(event, value); return pageTranslation.read(hash, page); });
+   }
+   return {
+diff --git a/outputs/client/desktop/page-translation-store.cjs b/outputs/client/desktop/page-translation-store.cjs
+index bacd464..2320070 100644
+--- a/outputs/client/desktop/page-translation-store.cjs
++++ b/outputs/client/desktop/page-translation-store.cjs
+@@ -2,7 +2,7 @@
+  * Local patch: on-disk store for rolling page translation.
+  *
+  *   <directory>/<sha256>/source.pdf            the original, verified against its hash
+- *   <directory>/<sha256>/batch-<a>-<b>.pdf     pdf2zh mono output for pages a..b (1-based)
++ *   <directory>/<sha256>/batch-<a>-<b>.pdf     translated pages a..b (1-based) only, in order
+  *   <directory>/<sha256>/index.json            { schemaVersion, lastOpened, pages: {page: file}, failed }
+  *
+  * Pages in the API are 0-based. The store can be regenerated, so it is not part of backups.
+@@ -12,7 +12,7 @@ const { join, basename } = require('node:path');
+ const { createHash, randomUUID } = require('node:crypto');
+ 
+ const HASH = /^[a-f0-9]{64}$/;
+-const BATCH = /^batch-\d+-\d+\.pdf$/;
++const BATCH = /^batch-(\d+)-(\d+)\.pdf$/;
+ 
+ function createPageTranslationStore({ directory, limitBytes, now = Date.now }) {
+   const folder = hash => {
+@@ -66,10 +66,12 @@ function createPageTranslationStore({ directory, limitBytes, now = Date.now }) {
+     },
+     async recordFailure(hash, pages) { await update(hash, index => { index.failed = [...new Set([...index.failed, ...pages])]; }); },
+     async clearFailure(hash, page) { await update(hash, index => { index.failed = index.failed.filter(item => item !== page); }); },
++    /** The batch file holding `page` and that page's 1-based number inside it. */
+     async readPage(hash, page) {
+       const name = (await readIndex(hash)).pages[page];
+-      if (!name || !BATCH.test(name)) return null;
+-      try { return new Uint8Array(await fs.readFile(join(folder(hash), name))); }
++      const match = typeof name === 'string' ? BATCH.exec(name) : null;
++      if (!match) return null;
++      try { return { bytes: new Uint8Array(await fs.readFile(join(folder(hash), name))), pageNumber: page + 2 - Number(match[1]) }; }
+       catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+     },
+     async prune(keepHash) {
+diff --git a/outputs/client/desktop/page-translation.cjs b/outputs/client/desktop/page-translation.cjs
+index 5770671..580f57b 100644
+--- a/outputs/client/desktop/page-translation.cjs
++++ b/outputs/client/desktop/page-translation.cjs
+@@ -82,8 +82,12 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+     current.onMessage(message => { if (worker === current) void handle(message); });
+     current.onExit(() => {
+       if (worker !== current) return;
++      const wasReady = ready;
+       worker = null; ready = false;
+-      if (running) { log('page-translation-worker-exit', { pages: running.pages.length }); running = null; crashes++; if (crashes >= 2) stopped = true; }
++      // Any exit we did not ask for is a crash, including one before "ready" (broken
++      // venv, missing model), so a bad setup cannot respawn Python on every page turn.
++      log('page-translation-worker-exit', { pages: running?.pages.length ?? 0, ready: wasReady });
++      running = null; crashes++; if (crashes >= 2) stopped = true;
+       emit();
+     });
+   }
+@@ -107,19 +111,26 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+     if (message?.ready === true) { ready = true; pump(); return; }
+     if (!running || message?.id !== running.id) return;
+     const finished = running, doc = docs.get(finished.hash);
+-    if (message.ok === true) {
+-      await store.recordBatch(finished.hash, finished.pages, finished.output);
+-      for (const page of finished.pages) { doc.done.add(page); doc.failed.delete(page); }
+-      crashes = 0;
+-    } else if (!message.cancelled) {
+-      await store.recordFailure(finished.hash, finished.pages);
+-      for (const page of finished.pages) doc.failed.add(page);
+-      log('page-translation-failed', { pages: finished.pages.length });
++    try {
++      if (message.ok === true) {
++        crashes = 0;
++        await store.recordBatch(finished.hash, finished.pages, finished.output);
++        for (const page of finished.pages) { doc.done.add(page); doc.failed.delete(page); }
++      } else if (!message.cancelled) {
++        for (const page of finished.pages) doc.failed.add(page);
++        log('page-translation-failed', { pages: finished.pages.length });
++        await store.recordFailure(finished.hash, finished.pages);
++      }
++    } catch (error) {
++      // A store error (e.g. Windows EPERM on rename) must never reach unhandledRejection,
++      // which would quit the reader without saving; the batch can be redone later.
++      log('page-translation-store-error', { code: error?.code || 'UNKNOWN' });
++    } finally {
++      if (doc.wanted !== null && finished.pages.includes(doc.wanted) && !message.cancelled) doc.wanted = null;
++      running = null;
++      emit();
++      pump();
+     }
+-    if (doc.wanted !== null && finished.pages.includes(doc.wanted) && !message.cancelled) doc.wanted = null;
+-    running = null;
+-    emit();
+-    pump();
+   }
+ 
+   return {
+@@ -138,9 +149,16 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+       const doc = docs.get(hash);
+       if (!doc) return;
+       active = hash; doc.failed.delete(page); doc.wanted = page;
+-      void store.clearFailure(hash, page);
++      void store.clearFailure(hash, page).catch(error => log('page-translation-store-error', { code: error?.code || 'UNKNOWN' }));
+       cancelIfStale(); emit(); pump();
+     },
++    /** The reader no longer wants pages of this document (closed, background off, not shown). */
++    idle(hash) {
++      const doc = docs.get(hash);
++      if (!doc) return;
++      doc.auto = false; doc.wanted = null;
++      cancelIfStale(); emit();
++    },
+     read: (hash, page) => store.readPage(hash, page),
+     kick() { pump(); },
+     async dispose() {
+diff --git a/outputs/client/desktop/preload.cjs b/outputs/client/desktop/preload.cjs
+index 377b3c9..c58b4fa 100644
+--- a/outputs/client/desktop/preload.cjs
++++ b/outputs/client/desktop/preload.cjs
+@@ -32,6 +32,7 @@ contextBridge.exposeInMainWorld('learnSomething', {
+     setPage: (hash, page, auto) => ipcRenderer.invoke('learn:pt-page', { hash, page, auto }),
+     retry: (hash, page) => ipcRenderer.invoke('learn:pt-retry', { hash, page }),
+     read: (hash, page) => ipcRenderer.invoke('learn:pt-read', { hash, page }),
++    idle: hash => ipcRenderer.invoke('learn:pt-idle', { hash }),
+     onStatus(handler) {
+       const listener = (_event, status) => handler(status);
+       ipcRenderer.on('learn:pt-status', listener);
+diff --git a/outputs/client/src/adapters/desktop.ts b/outputs/client/src/adapters/desktop.ts
+index 4f4ec68..b8b9296 100644
+--- a/outputs/client/src/adapters/desktop.ts
++++ b/outputs/client/src/adapters/desktop.ts
+@@ -20,7 +20,8 @@ export interface DesktopBridge {
+     open: (hash: string, bytes: Uint8Array, pageCount: number) => Promise<void>;
+     setPage: (hash: string, page: number, auto: boolean) => Promise<void>;
+     retry: (hash: string, page: number) => Promise<void>;
+-    read: (hash: string, page: number) => Promise<Uint8Array | null>;
++    read: (hash: string, page: number) => Promise<{ bytes: Uint8Array; pageNumber: number } | null>;
++    idle: (hash: string) => Promise<void>;
+     onStatus: (handler: (status: import('../domain/page-translation').PageTranslationStatus) => void) => () => void;
+   };
+ }
+diff --git a/outputs/client/src/components/DocumentReader.tsx b/outputs/client/src/components/DocumentReader.tsx
+index 5ba0211..2db9cdf 100644
+--- a/outputs/client/src/components/DocumentReader.tsx
++++ b/outputs/client/src/components/DocumentReader.tsx
+@@ -69,7 +69,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+   const pageTranslation = desktop()?.pageTranslation;
+   const [ptHash, setPtHash] = useState<string | null>(null), [ptStatus, setPtStatus] = useState<PageTranslationStatus | null>(null);
+   const [translated, setTranslated] = useState(false), [background, setBackground] = useState(loadBackgroundTranslation);
+-  const [ptBytes, setPtBytes] = useState<Uint8Array | null>(null);
++  const [ptBytes, setPtBytes] = useState<{ bytes: Uint8Array; pageNumber: number } | null>(null);
+   const [appearanceSaved, setAppearanceSaved] = useState(true), [positionSaved, setPositionSaved] = useState(true);
+   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null), [loading, setLoading] = useState(source.kind === 'pdf');
+   const [fileError, setFileError] = useState(''), [availableWidth, setAvailableWidth] = useState(700);
+@@ -174,7 +174,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+     } else return;
+     pendingPosition.current = null; restoring.current = false; scroll();
+   };
+-  useLayoutEffect(restore, [zoom, availableWidth, geometry, layout, view, pdf, navigationRevision]);
++  useLayoutEffect(restore, [zoom, availableWidth, geometry, layout, view, pdf, navigationRevision, translated]);
+   const locateSearch = (marker: HTMLElement | null, request: number) => {
+     if (pendingSearch.current !== request) return;
+     restore(); pendingSearch.current = null;
+@@ -275,6 +275,13 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+     pendingPosition.current = { ...position.current }; restoring.current = true;
+     setForcedPage(saved.pageIndex); setLayout(value);
+   };
++  // Local patch: keep the reading position across 原文｜譯文. Entering reads it from the
++  // continuous pages; leaving restores what was kept (the translated view never moves it).
++  const toggleTranslated = () => {
++    if (!translated) position.current = { ...readPosition() };
++    pendingPosition.current = { ...position.current }; anchor.current = null; restoring.current = true;
++    setTranslated(value => !value);
++  };
+   const switchView = (value: 'original' | 'text') => {
+     if (value === view) return;
+     if (search?.pageIndex === position.current.pageIndex) pendingSearch.current = search.request;
+@@ -313,6 +320,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+     if (source.kind !== 'pdf') { setLoading(false); return; }
+     let cancelled = false, opened: PDFDocumentProxy | undefined;
+     const controller = new AbortController();
++    setPtHash(null); setPtStatus(null); setPtBytes(null); setTranslated(false);
+     const load = async () => {
+       const bytes = await getDocumentBytes(source.id); if (cancelled) return;
+       if (!bytes) throw new Error('Missing document'); opened = await loadPdfDocument(bytes, controller.signal);
+@@ -334,9 +342,12 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+   }, [ptHash]);
+   useEffect(() => {
+     const auto = background && autoTranslate;
+-    if (!pageTranslation || !ptHash || (!auto && !translated)) return;
++    if (!pageTranslation || !ptHash) return;
++    // Nobody wants pages of this document right now: tell the main process to stop.
++    if (!auto && !translated) { void pageTranslation.idle(ptHash).catch(() => {}); return; }
+     void pageTranslation.setPage(ptHash, pageIndex, auto).catch(() => {});
+   }, [ptHash, pageIndex, background, translated, autoTranslate]);
++  useEffect(() => () => { if (ptHash) void pageTranslation?.idle(ptHash).catch(() => {}); }, [ptHash]);
+   const pageReady = Boolean(ptStatus?.done.includes(pageIndex));
+   useEffect(() => {
+     setPtBytes(null);
+@@ -411,7 +422,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+   const palette = readerTheme(paper, ink) as CSSProperties;
+   const detached = !continuous && openedPage >= 0 && openedPage !== pageIndex ? annotationProps.annotations.find(annotation => annotation.id === annotationProps.openAnnotationId && annotation.deletedAt === undefined && !annotation.figure) : undefined;
+   return <section ref={rootRef} className="document-reader" role="region" aria-label={t("文档阅读：{0}", [source.name])} data-testid="document-reader" data-reader-focused={focused} data-reader-figure={!!openedFigure && figureDocked} data-figure-layout={figureStacked ? 'stacked' : 'side'} data-reader-dark={colorLuminance(paper) < .25 ? 'true' : 'false'} data-reader-narrow={narrow} data-reader-layout={continuous ? 'continuous' : 'paged'} style={palette}>
+-    <ReaderToolbar figureSelecting={figureSelecting} onToggleFigure={pdf && onFigureAsk ? toggleFigure : undefined} onReturnFromLink={linkHistory.length ? returnFromLink : undefined} contextMode={contextMode} onContextMode={onContextMode} relevantContext={usesRelevantContext(source, contextMode)} onOpenFile={onOpenFile} name={source.name} kind={source.kind} pageCount={source.pages.length} pageIndex={pageIndex} pageInput={pageInput} pageInputRef={pageInputRef} onPageInput={setPageInput} onCommitPage={commitPage} onPage={selectPage} zoom={zoom} onZoom={changeZoom} view={view} onView={switchView} translation={pageTranslation && ptHash ? { active: translated, status: pageStatus(ptStatus, pageIndex), background, onToggle: () => setTranslated(value => !value), onRetry: () => { void pageTranslation.retry(ptHash, pageIndex).catch(() => {}); }, onBackground: value => { setBackground(value); saveBackgroundTranslation(value); } } : undefined} layout={layout} onLayout={switchLayout} appearance={appearance} onAppearance={value => { setCompareOriginal(false); setAppearance(value); }} saved={appearanceSaved && positionSaved} compareOriginal={compareOriginal} onCompareOriginal={() => setCompareOriginal(value => !value)} navigationOpen={navigationOpen} onToggleNavigation={() => setNavigationOpen(value => !value)} focused={focused} onToggleFocus={() => { flush(); onToggleFocus(); }} onClose={() => { flush(); onClose(); }} modelLabel={modelLabel} onOpenModelSettings={onOpenModelSettings} onBackup={onBackup} />
++    <ReaderToolbar figureSelecting={figureSelecting} onToggleFigure={pdf && onFigureAsk ? toggleFigure : undefined} onReturnFromLink={linkHistory.length ? returnFromLink : undefined} contextMode={contextMode} onContextMode={onContextMode} relevantContext={usesRelevantContext(source, contextMode)} onOpenFile={onOpenFile} name={source.name} kind={source.kind} pageCount={source.pages.length} pageIndex={pageIndex} pageInput={pageInput} pageInputRef={pageInputRef} onPageInput={setPageInput} onCommitPage={commitPage} onPage={selectPage} zoom={zoom} onZoom={changeZoom} view={view} onView={switchView} translation={pageTranslation && ptHash ? { active: translated, status: pageStatus(ptStatus, pageIndex), background, onToggle: toggleTranslated, onRetry: () => { void pageTranslation.retry(ptHash, pageIndex).catch(() => {}); }, onBackground: value => { setBackground(value); saveBackgroundTranslation(value); } } : undefined} layout={layout} onLayout={switchLayout} appearance={appearance} onAppearance={value => { setCompareOriginal(false); setAppearance(value); }} saved={appearanceSaved && positionSaved} compareOriginal={compareOriginal} onCompareOriginal={() => setCompareOriginal(value => !value)} navigationOpen={navigationOpen} onToggleNavigation={() => setNavigationOpen(value => !value)} focused={focused} onToggleFocus={() => { flush(); onToggleFocus(); }} onClose={() => { flush(); onClose(); }} modelLabel={modelLabel} onOpenModelSettings={onOpenModelSettings} onBackup={onBackup} />
+     {figureSelecting && <div className="figure-selection-hint" role="status">{t('框选整图，随后可画圈提问；按 Esc 或 Ctrl+Alt+A 取消。')}</div>}
+     <div className="document-reader-body">
+       <ReaderNavigation open={navigationOpen} source={source} annotations={annotationProps.annotations} pageIndex={pageIndex} outline={outline} outlineLoading={loading || outlineLoading} outlineError={outlineError || Boolean(fileError)} outlineTruncated={outlineTruncated} onClose={() => setNavigationOpen(false)} onPage={selectPage} onSearch={selectSearch} onClearSearch={clearSearch} onAnnotation={selectAnnotation} />
+@@ -419,7 +430,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+         {!hasText && !continuous && <p className="document-reader-warning">{t("这一页没有可提取的文字，可框选图片提问；暂不自动识别文字。")}</p>}
+         {view === 'original' && loading && <div className="document-reader-empty" role="status">{t("正在打开 PDF…")}</div>}
+         {view === 'original' && fileError && <div className="document-reader-empty" role="alert"><p>{t(fileError)}</p><button type="button" onClick={() => switchView('text')}>{t("打开已保存文字")}</button></div>}
+-        {translated && <div className='page-translation-view'>{ptBytes ? <TranslatedPage bytes={ptBytes} pageNumber={source.pages[pageIndex].pageNumber} availableWidth={availableWidth} zoom={zoom} /> : <div className='document-reader-empty' role='status'>{t(pageStatus(ptStatus, pageIndex) === 'failed' ? '这一页翻译失败' : '正在翻译这一页…')}</div>}</div>}
++        {translated && <div className='page-translation-view'>{ptBytes ? <TranslatedPage bytes={ptBytes.bytes} pageNumber={ptBytes.pageNumber} availableWidth={availableWidth} zoom={zoom} /> : <div className='document-reader-empty' role='status'>{t(pageStatus(ptStatus, pageIndex) === 'failed' ? '这一页翻译失败' : '正在翻译这一页…')}</div>}</div>}
+         {!translated && view === 'original' && pdf && (continuous ? <div className="reader-continuous-pages">{source.pages.map((p, index) => {
+           const size = pdfPageSize(geometry[index] || geometry[0] || { width: 612, height: 792 }, availableWidth, zoom);
+           const active = nearPages.has(index) || forcedPage === index || openedPage === index || translationPage === index;
+diff --git a/outputs/client/src/components/PageTranslationSwitch.tsx b/outputs/client/src/components/PageTranslationSwitch.tsx
+index 815fe25..2ae0a45 100644
+--- a/outputs/client/src/components/PageTranslationSwitch.tsx
++++ b/outputs/client/src/components/PageTranslationSwitch.tsx
+@@ -24,7 +24,7 @@ export function PageTranslationSwitch({ translation }: { translation: PageTransl
+       <button type="button" aria-pressed={active} onClick={() => { if (!active) translation.onToggle(); }}>{t('译文')}</button>
+     </div>
+     {showNote && <span className="page-translation-note" role="status">{t(note)}</span>}
+-    {status === 'failed' && <button type="button" className="profile-text-button" onClick={translation.onRetry}>{t('重试')}</button>}
++    {(status === 'failed' || status === 'stopped') && <button type="button" className="profile-text-button" onClick={translation.onRetry}>{t('重试')}</button>}
+     <label className="page-translation-background" title={t('背景预先翻译')}><input type="checkbox" checked={translation.background} onChange={event => translation.onBackground(event.target.checked)} />{t('背景预先翻译')}</label>
+   </div>;
+ }
+diff --git a/outputs/client/tests/page-translation-bridge.test.ts b/outputs/client/tests/page-translation-bridge.test.ts
+index 2545634..bf8cc6d 100644
+--- a/outputs/client/tests/page-translation-bridge.test.ts
++++ b/outputs/client/tests/page-translation-bridge.test.ts
+@@ -90,3 +90,14 @@ test('model activity is counted around chat requests, including aborted ones', a
+     assert.deepEqual(activity, [1, 0, 1, 0]);
+   } finally { server.closeAllConnections(); server.close(); }
+ });
++
++test('idle reaches the controller only for a document that was opened', async () => {
++  const controller: any = fakeController();
++  controller.idle = (...args: unknown[]) => controller.calls.push(['idle', ...args]);
++  const { call } = harness(controller);
++  await assert.rejects(async () => call('learn:pt-idle', { hash: HASH }));
++  await call('learn:pt-open', { hash: HASH, bytes: new Uint8Array([1]), pageCount: 3 });
++  await call('learn:pt-idle', { hash: HASH });
++  await assert.rejects(async () => call('learn:pt-idle', { hash: '../x' }));
++  assert.deepEqual(controller.calls.at(-1), ['idle', HASH]);
++});
+diff --git a/outputs/client/tests/page-translation-reader.test.ts b/outputs/client/tests/page-translation-reader.test.ts
+index 039b36c..864ffb1 100644
+--- a/outputs/client/tests/page-translation-reader.test.ts
++++ b/outputs/client/tests/page-translation-reader.test.ts
+@@ -66,3 +66,9 @@ test('the translated page is not squeezed into the 250px original-page stage', a
+   assert.match(markup, /data-testid="translated-page"/);
+   assert.doesNotMatch(markup, /document-page-stage/); // documents.css fixes that class to width: 250px
+ });
++
++test('after the translator stopped, the current page can still be retried', () => {
++  const stopped = render({ active: true, status: 'stopped', background: true, onToggle: noop, onRetry: noop, onBackground: noop });
++  assert.match(stopped, /已暫停自動翻譯/);
++  assert.match(stopped, />重試</);
++});
+diff --git a/outputs/client/tests/page-translation-store.test.ts b/outputs/client/tests/page-translation-store.test.ts
+index a08e890..8dfe11d 100644
+--- a/outputs/client/tests/page-translation-store.test.ts
++++ b/outputs/client/tests/page-translation-store.test.ts
+@@ -38,7 +38,10 @@ test('translated batches survive a restart and are read back by page', async ()
+     await store.recordBatch(hash, [2, 3, 4], file);
+     const reopened = createPageTranslationStore({ directory: dir.directory, limitBytes: 1e9 });
+     assert.deepEqual(await reopened.open(hash), { hasSource: true, done: [2, 3, 4], failed: [] });
+-    assert.equal(new TextDecoder().decode((await reopened.readPage(hash, 3))!), 'BATCH');
++    const read = (await reopened.readPage(hash, 3))!;
++    assert.equal(new TextDecoder().decode(read.bytes), 'BATCH');
++    assert.equal(read.pageNumber, 2, 'page index 3 is the 2nd page of batch-3-5 (pages 3..5, 1-based)');
++    assert.equal((await reopened.readPage(hash, 2))!.pageNumber, 1);
+     assert.equal(await reopened.readPage(hash, 5), null);
+   } finally { dir.close(); }
+ });
+diff --git a/outputs/client/tests/page-translation.test.ts b/outputs/client/tests/page-translation.test.ts
+index 5245c19..175f9cb 100644
+--- a/outputs/client/tests/page-translation.test.ts
++++ b/outputs/client/tests/page-translation.test.ts
+@@ -24,7 +24,7 @@ function memoryStore(initial: Record<string, number[]> = {}) {
+     async recordBatch(hash: string, pages: number[]) { for (const page of pages) get(done, hash).add(page); },
+     async recordFailure(hash: string, pages: number[]) { for (const page of pages) get(failed, hash).add(page); },
+     async clearFailure(hash: string, page: number) { get(failed, hash).delete(page); },
+-    async readPage(hash: string, page: number) { return get(done, hash).has(page) ? new Uint8Array([page]) : null; },
++    async readPage(hash: string, page: number) { return get(done, hash).has(page) ? { bytes: new Uint8Array([page]), pageNumber: 1 } : null; },
+     async prune() { return 0; },
+   };
+ }
+@@ -148,7 +148,7 @@ test('pages translated in an earlier session are not requested again', async ()
+   h.controller.setPage(A, 0, { auto: true });
+   await ready(h);
+   assert.deepEqual(h.requests().map(r => r.pages), [[3, 4]]);
+-  assert.deepEqual([...(await h.controller.read(A, 1))!], [1]);
++  assert.deepEqual([...(await h.controller.read(A, 1))!.bytes], [1]);
+ });
+ 
+ test('a failed batch is skipped and can be retried page by page', async () => {
+@@ -201,3 +201,59 @@ test('the pdf2zh config is optional and resolves paths relative to itself', () =
+     assert.equal(config.cacheLimitBytes, 2048 * 1024 * 1024);
+   } finally { rmSync(base, { recursive: true, force: true }); }
+ });
++
++test('a store error while recording a batch does not wedge the controller or escape as an unhandled rejection', async () => {
++  const store = memoryStore();
++  store.recordBatch = async () => { throw Object.assign(new Error('EPERM rename'), { code: 'EPERM' }); };
++  const unhandled: unknown[] = [];
++  const listener = (reason: unknown) => unhandled.push(reason);
++  process.on('unhandledRejection', listener);
++  try {
++    const h = harness({ store });
++    await h.controller.open(A, new Uint8Array(), 92);
++    h.controller.setPage(A, 0, { auto: true });
++    await ready(h);
++    await h.worker().reply({ id: h.requests()[0].id, ok: true });
++    await settle();
++    assert.deepEqual(unhandled, []);
++    assert.equal(h.requests().length, 2, 'the next batch still starts');
++    assert.deepEqual(last(h.statuses).running, last(h.requests()).pages);
++  } finally { process.off('unhandledRejection', listener); }
++});
++
++test('a worker that dies before it is ready counts as a crash, so a broken setup stops respawning', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await settle();
++  await h.worker().exit();
++  h.controller.kick(); await settle();
++  assert.equal(h.workers.length, 2);
++  await h.worker().exit();
++  assert.equal(last(h.statuses).stopped, true);
++  h.controller.kick(); h.controller.setPage(A, 1, { auto: true }); await settle();
++  assert.equal(h.workers.length, 2, 'no third spawn');
++});
++
++test('idle stops background work for a document nobody is looking at', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  const first = h.requests()[0];
++  h.controller.idle(A); await settle();
++  assert.deepEqual(last(h.worker().sent), { cancel: first.id });
++  await h.worker().reply({ id: first.id, ok: false, error: 'task cancelled', cancelled: true });
++  h.controller.kick(); await settle();
++  assert.equal(h.requests().length, 1, 'nothing new after idle');
++});
++
++test('turning background translation off lets the running batch end and starts nothing after it', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  h.controller.idle(A); await settle();
++  await h.worker().reply({ id: h.requests()[0].id, ok: true });
++  assert.equal(h.requests().length, 1);
++});
+-- 
+2.56.0.windows.4
+
