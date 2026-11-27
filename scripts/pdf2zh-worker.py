@@ -1,0 +1,153 @@
+"""Resident pdf2zh page translator for Eatastar's rolling page translation.
+
+Eatastar's main process starts this script with the pdf2zh venv's Python and
+talks to it over stdin/stdout, one JSON object per line (UTF-8):
+
+  worker -> {"ready": true}                       once the layout model is loaded
+  main   -> {"id", "source", "pages", "output"}   pages are 0-based; absolute paths
+  worker -> {"id", "ok": true}                     mono PDF written to "output"
+  worker -> {"id", "ok": false, "error", "cancelled"}
+  main   -> {"cancel": id}                         cancel a running or queued request
+
+Loading the layout model once saves ~10 s per batch compared with the CLI.
+Settings (model, languages, prompt) come from config/pdf2zh.json; Ollama's
+address comes from the environment Eatastar passes (config/ollama.json).
+Logs go to stderr only; stdout carries protocol messages.
+"""
+import json
+import os
+import queue
+import sys
+import threading
+from pathlib import Path
+
+
+def parse_line(line):
+    """One protocol line to a dict; None for blank or malformed lines (a BOM is ignored)."""
+    line = line.lstrip("﻿").strip()
+    if not line:
+        return None
+    try:
+        message = json.loads(line)
+    except ValueError:
+        return None
+    return message if isinstance(message, dict) else None
+
+
+def _valid(request):
+    pages = request.get("pages")
+    return (
+        isinstance(request.get("source"), str)
+        and isinstance(request.get("output"), str)
+        and isinstance(pages, list)
+        and len(pages) > 0
+        and all(type(page) is int and page >= 0 for page in pages)
+    )
+
+
+class Worker:
+    """Runs one translation at a time; cancel() may be called from another thread."""
+
+    def __init__(self, translate, out):
+        self._translate = translate
+        self._out = out
+        self._lock = threading.Lock()
+        self._events = {}
+
+    def register(self, request_id):
+        with self._lock:
+            self._events.setdefault(request_id, threading.Event())
+
+    def cancel(self, request_id):
+        with self._lock:
+            event = self._events.get(request_id)
+        if event:
+            event.set()
+
+    def handle(self, request):
+        request_id = request.get("id")
+        if not _valid(request):
+            self._out({"id": request_id, "ok": False, "error": "invalid request", "cancelled": False})
+            return
+        self.register(request_id)
+        with self._lock:
+            event = self._events[request_id]
+        output = request["output"]
+        temporary = output + ".tmp"
+        try:
+            if event.is_set():
+                raise RuntimeError("cancelled before start")
+            stream = Path(request["source"]).read_bytes()
+            mono, _dual = self._translate(stream=stream, pages=list(request["pages"]), thread=1, cancellation_event=event)
+            Path(temporary).write_bytes(mono)
+            os.replace(temporary, output)
+            self._out({"id": request_id, "ok": True})
+        except BaseException as error:  # CancelledError is a BaseException
+            if os.path.exists(temporary):
+                os.remove(temporary)
+            self._out({"id": request_id, "ok": False, "error": str(error) or type(error).__name__, "cancelled": event.is_set()})
+            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+                raise
+        finally:
+            with self._lock:
+                self._events.pop(request_id, None)
+
+
+def _emit(message):
+    sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    config_path = Path(__file__).resolve().parents[1] / "config" / "pdf2zh.json"
+    if "--config" in sys.argv:
+        config_path = Path(sys.argv[sys.argv.index("--config") + 1])
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    prompt_path = (config_path.parent / config["prompt"]).resolve()
+
+    from string import Template
+    from pdf2zh.doclayout import ModelInstance, OnnxModel
+    from pdf2zh.high_level import translate_stream
+
+    model = OnnxModel.load_available()
+    ModelInstance.value = model
+    prompt = Template(prompt_path.read_text(encoding="utf-8"))
+    service = "ollama:" + config["model"]
+
+    def translate(stream, pages, thread, cancellation_event):
+        return translate_stream(
+            stream=stream, pages=pages, lang_in=config["langIn"], lang_out=config["langOut"],
+            service=service, thread=thread, model=model, prompt=prompt,
+            cancellation_event=cancellation_event,
+        )
+
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    worker = Worker(translate=translate, out=_emit)
+    pending = queue.Queue()
+
+    def read_stdin():
+        for line in sys.stdin:
+            message = parse_line(line)
+            if message is None:
+                if line.strip():
+                    print("pdf2zh-worker: ignored malformed line", file=sys.stderr)
+                continue
+            if "cancel" in message:
+                worker.cancel(message["cancel"])
+            else:
+                worker.register(message.get("id"))
+                pending.put(message)
+        pending.put(None)
+
+    threading.Thread(target=read_stdin, daemon=True).start()
+    _emit({"ready": True})
+    while True:
+        request = pending.get()
+        if request is None:
+            break
+        worker.handle(request)
+
+
+if __name__ == "__main__":
+    main()
