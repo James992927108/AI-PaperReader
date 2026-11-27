@@ -2,9 +2,14 @@
 
 程式碼在 `src\eatastar\outputs\client`，worker 在 `scripts\pdf2zh-worker.py`。
 
-## 待處理
+## 待處理（v1.6.0 review 的 Minor，都不影響正常使用）
 
-（目前沒有。新的問題請照優先順序加在這裡。）
+- [ ] **一定失敗的頁會在切換文件時重跑**：M2 改成每次開啟都清掉 failed；在兩篇論文間來回切換時，同一個壞頁每次都重翻一批。改成「每份文件每個 app session 只重試一次」，`store.recordFailure` 存的資料也才有用處 — `desktop/page-translation.cjs` `open()`
+- [ ] **翻譯程式停掉後仍會重開**：`stopped` 之後，譯文模式＋背景翻譯關閉時的 `wanted` 頁不受限制，每翻一頁就再開一次 Python；應該只有按「重試」才繞過 — `pump()`
+- [ ] **讀 index 與寫 index 撞在一起**：`readPage`／`prune` 不經過佇列，Windows 上 rename 覆蓋正在讀的 `index.json` 可能 EPERM，那批會被重翻；`writeIndex` 遇到 EPERM／EBUSY 短暫重試 — `page-translation-store.cjs`
+- [ ] **檔案不見且不在目前範圍的頁顯示「排隊翻譯中」**：實際上不會排程，狀態文字不符 — M4 的後續
+- [ ] **E2E 暫存資料夾不會清**：`src\eatastar\work\e2e\profile-*` 每次執行都累積；而且在開發機上，fixture 的譯文會寫進本機的 pdf2zh 翻譯快取（開發機設定沒有 `home`）— `e2e/app.ts`
+- [ ] **E2E 第一項寫死批次 [0,1,2]**：批次大小一改就會壞，改成「包含第 1 頁」
 
 ## 待觀察
 
