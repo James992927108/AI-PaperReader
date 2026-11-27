@@ -1,4 +1,4 @@
-From ae9ae9a7cc8e60fb5a64dfd93232033a05d4b7c6 Mon Sep 17 00:00:00 2001
+From 77173ba7768ed54fdaf3b4d19eed6cade71ef3a5 Mon Sep 17 00:00:00 2001
 From: "AnthonyTeng" <james992927108@gmail.com>
 Date: Fri, 27 Nov 2026 13:41:12 +0800
 Subject: [PATCH] Reader: compact translation toolbar, translated pages follow

@@ -1,4 +1,4 @@
-From 419b7ffec7e9db2001b343c840283bbc1e8638cf Mon Sep 17 00:00:00 2001
+From 278e5ffeb0889bffba77ebc19cd354e94a6363b3 Mon Sep 17 00:00:00 2001
 From: "AnthonyTeng" <james992927108@gmail.com>
 Date: Thu, 26 Nov 2026 17:15:17 +0800
 Subject: [PATCH] Disable Ollama thinking for translation requests

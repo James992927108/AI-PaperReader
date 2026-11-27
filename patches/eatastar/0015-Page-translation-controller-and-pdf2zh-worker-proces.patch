@@ -1,4 +1,4 @@
-From 3200137625c9587ca69bce6184b88b5ecf750e06 Mon Sep 17 00:00:00 2001
+From 67eed144dd66e7b3cf824d430484b7d50b1466ea Mon Sep 17 00:00:00 2001
 From: "AnthonyTeng" <james992927108@gmail.com>
 Date: Fri, 27 Nov 2026 10:59:53 +0800
 Subject: [PATCH] Page translation: controller and pdf2zh worker process

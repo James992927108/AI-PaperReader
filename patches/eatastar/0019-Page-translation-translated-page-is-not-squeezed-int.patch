@@ -1,4 +1,4 @@
-From b3fa18718f8fcc14ed192de1495074afea0cd9be Mon Sep 17 00:00:00 2001
+From 7a9fc9545e6f30b1dacccde40f4a8fb1dc3d34cf Mon Sep 17 00:00:00 2001
 From: "AnthonyTeng" <james992927108@gmail.com>
 Date: Fri, 27 Nov 2026 11:20:17 +0800
 Subject: [PATCH] Page translation: translated page is not squeezed into the

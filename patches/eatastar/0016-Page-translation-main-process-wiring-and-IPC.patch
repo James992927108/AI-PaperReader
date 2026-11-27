@@ -1,4 +1,4 @@
-From a174271cf9eb76fc3e58fc85cc0a8b0adb2b761d Mon Sep 17 00:00:00 2001
+From f039b91dafa670bebe93faac17901dc9aea5be78 Mon Sep 17 00:00:00 2001
 From: "AnthonyTeng" <james992927108@gmail.com>
 Date: Fri, 27 Nov 2026 11:02:39 +0800
 Subject: [PATCH] Page translation: main-process wiring and IPC

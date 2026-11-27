@@ -1,4 +1,4 @@
-From 537e6adccda531eca18d6a51db9bd690c2bc5d03 Mon Sep 17 00:00:00 2001
+From 543cc7dbfcd79ab8cd6dcbf41fe9d93956c97d5b Mon Sep 17 00:00:00 2001
 From: "AnthonyTeng" <james992927108@gmail.com>
 Date: Fri, 27 Nov 2026 09:42:59 +0800
 Subject: [PATCH] Block remote images in model replies; Electron 44.9.1, KaTeX
