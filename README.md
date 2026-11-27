@@ -122,8 +122,10 @@ powershell -ExecutionPolicy Bypass -File scripts\pack-share.ps1   # 輸出到 do
 
 - 不含個人資料：`data`、`logs`、`papers`、`downloads`、`src`、`apps\eatastar-prev` 都不打包；打包完會掃描內容，出現作者帳號、公司或本機路徑字樣就停止。
 - 換路徑也能用：Python 是獨立的執行環境（不是 venv），設定都用相對路徑。
-- 資料寫在解壓後的 `data\`：`config\portable.json` 讓 `start.ps1` 把 Eatastar 資料放到 `data\MarginChat`；`config\pdf2zh.json` 的 `home` 讓翻譯快取放到 `data\pdf2zh-home`。不需要 junction。
-- 9B 模型不設 `num_gpu 99`，由 Ollama 依對方顯示卡自動分配。
+- 資料寫在解壓後的 `data\`：有 `config\portable.json` 時，Eatastar 自己把資料放到 `data\MarginChat`（用 `start.cmd` 或直接開 exe 都一樣）；`config\pdf2zh.json` 的 `home` 讓翻譯快取放到 `data\pdf2zh-home`。不需要 junction。資料夾外只會有 Ollama 金鑰（`%USERPROFILE%\.ollama`）與 `%TEMP%` 暫存檔。
+- 可攜版的 Ollama 用 **11435** 埠，不會沿用同事自己裝的 Ollama（11434，沒有這些模型）；預設的模型連線跟著 `config\ollama.json` 的 `host`。
+- 9B 模型不設 `num_gpu 99`，由 Ollama 依對方顯示卡自動分配。模型清單（manifest list）裡的每個子 manifest 都會一起處理。
+- 更新程式：同事先刪除 `apps\`，再解壓新的 program zip（避免舊版 Python 套件殘留）。
 
 ## 版本控制（git）
 

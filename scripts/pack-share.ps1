@@ -15,10 +15,15 @@ $version = (Get-Content "$Root\src\eatastar\outputs\client\package.json" -Raw | 
 $Stage = "$Out\stage"
 $Program = "$Stage\program\AI-PaperReader"
 $Models = "$Stage\models\AI-PaperReader"
-$PythonHome = Get-ChildItem "$Root\toolchain\uv-python" -Directory | Where-Object { $_.Name -like 'cpython-3.12.*' -and -not $_.LinkType } | Select-Object -First 1
+# The interpreter the pdf2zh venv was built on (resolving a junction to its real folder).
+$venvHome = ((Get-Content "$Root\apps\pdf2zh\pyvenv.cfg") -match '^home\s*=' -replace '^home\s*=\s*', '' | Select-Object -First 1).Trim()
+$PythonHome = Get-Item $venvHome
+if ($PythonHome.LinkType) { $PythonHome = Get-Item ($PythonHome.Target | Select-Object -First 1) }
 
 if (Get-Process | Where-Object { $_.Path -like "$Root\apps\*" }) { throw '請先關閉 Eatastar 與 Ollama（stop.cmd）再打包。' }
-if (-not $PythonHome) { throw "找不到 Python 執行環境：$Root\toolchain\uv-python" }
+if (-not (Test-Path "$($PythonHome.FullName)\python.exe")) { throw "找不到 pdf2zh 用的 Python：$venvHome" }
+New-Item -ItemType Directory -Force $Out | Out-Null
+if ((Get-Item $Out).PSDrive.Name -ne (Get-Item $Root).PSDrive.Name) { throw "-Out 要和專案在同一個磁碟（staging 用 hard link）：$Out" }
 if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
 
 # Hard links: staging costs no disk space and no copy time; only new files are real copies.
@@ -50,7 +55,11 @@ Copy-Linked "$Root\data\babeldoc-cache" "$Program\data\pdf2zh-home\.cache\babeld
 New-Item -ItemType Directory -Force "$Program\scripts", "$Program\config" | Out-Null
 foreach ($f in 'pdf2zh-worker.py', 'prompt-zh-TW.txt', 'env.ps1', 'start.ps1', 'stop.ps1') { New-Item -ItemType HardLink -Path "$Program\scripts\$f" -Target "$Root\scripts\$f" | Out-Null }
 foreach ($f in 'start.cmd', 'stop.cmd') { New-Item -ItemType HardLink -Path "$Program\$f" -Target "$Root\$f" | Out-Null }
-Copy-Item "$Root\config\ollama.json" "$Program\config\ollama.json"
+# Its own port: a colleague's own Ollama on 11434 has other models, and reusing it would
+# leave chat and translation without theirs. The default connections follow this host.
+$ollama = Get-Content "$Root\config\ollama.json" -Raw | ConvertFrom-Json
+$ollama.host = 'http://127.0.0.1:11435'
+Write-Utf8 "$Program\config\ollama.json" ($ollama | ConvertTo-Json -Depth 5)
 $pdf2zh = Get-Content "$Root\config\pdf2zh.json" -Raw | ConvertFrom-Json
 $pdf2zh.python = '../apps/python/python.exe'
 $pdf2zh | Add-Member -NotePropertyName home -NotePropertyValue '../data/pdf2zh-home' -Force
@@ -64,9 +73,11 @@ AI-PaperReader v$version（可攜版）
 2. 執行 start.cmd。第一次開啟模型要載入約 10–30 秒。
 3. 開 PDF 就能閱讀、提問；英文 PDF 會在背景先翻譯後面幾頁，工具列「原文｜譯文」切換。
 
-- 所有資料（對話、批註、開過的 PDF、譯文）都在 data\ 底下，不會寫到其他地方。
+- 對話、批註、開過的 PDF 與譯文都在 data\ 底下（直接開 apps\eatastar 裡的 exe 也一樣）。
+  另外只有 Ollama 的金鑰（%USERPROFILE%\.ollama，幾 KB）與暫存檔（%TEMP%）會寫在資料夾外。
 - 用完執行 stop.cmd 釋放顯示卡記憶體。
-- 更新程式：用新的 program zip 覆蓋解壓縮即可，data\ 與模型不受影響。
+- 本機 Ollama 用 11435 埠，不會和你自己裝的 Ollama（11434）衝突。
+- 更新程式：先刪除 apps\ 資料夾，再把新的 program zip 解壓縮到同一個位置；data\ 與模型不受影響。
 - 需要 Windows 10/11 64 位元；有 NVIDIA 顯示卡會快很多，沒有也能用（較慢）。
 "@
 
@@ -77,37 +88,65 @@ $src = "$Root\models\ollama"
 $dst = "$Models\models\ollama"
 New-Item -ItemType Directory -Force "$dst\blobs" | Out-Null
 $wanted = @{}
+function Write-Blob([byte[]]$bytes) {
+    $hash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
+    [IO.File]::WriteAllBytes("$dst\blobs\sha256-$hash", $bytes)
+    $wanted["sha256-$hash"] = $true
+    return $hash
+}
+$utf8 = New-Object Text.UTF8Encoding($false)
+# Rewrites a manifest in place: params without num_gpu, and for a manifest list
+# (manifests-v2) each child manifest that is present on disk, re-hashed if it changed.
+function Update-Manifest($manifest) {
+    foreach ($entry in @($manifest.manifests) | Where-Object { $_ }) {
+        $name = $entry.digest -replace ':', '-'
+        if (-not (Test-Path "$src\blobs\$name")) { continue }
+        $child = Get-Content "$src\blobs\$name" -Raw | ConvertFrom-Json
+        if (Update-Manifest $child) {
+            $bytes = $utf8.GetBytes(($child | ConvertTo-Json -Depth 10 -Compress))
+            $entry.digest = 'sha256:' + (Write-Blob $bytes)
+            if ($entry.PSObject.Properties.Name -contains 'size') { $entry.size = $bytes.Length }
+        } else { $wanted[$name] = $true }
+    }
+    $changed = $false
+    foreach ($layer in @($manifest.config) + @($manifest.layers) | Where-Object { $_ }) {
+        $name = $layer.digest -replace ':', '-'
+        if ($layer.mediaType -eq 'application/vnd.ollama.image.params') {
+            $params = Get-Content "$src\blobs\$name" -Raw | ConvertFrom-Json
+            if ($params.PSObject.Properties.Name -contains 'num_gpu') {
+                $params.PSObject.Properties.Remove('num_gpu')
+                $bytes = $utf8.GetBytes(($params | ConvertTo-Json -Compress))
+                $hash = Write-Blob $bytes
+                $layer.digest = "sha256:$hash"; $layer.size = $bytes.Length
+                if ($layer.PSObject.Properties.Name -contains 'from') { $layer.from = "sha256-$hash" }
+                $changed = $true
+                continue
+            }
+        }
+        $wanted[$name] = $true
+    }
+    return $changed
+}
 foreach ($dir in 'manifests', 'manifests-v2') {
     if (-not (Test-Path "$src\$dir")) { continue }
     Get-ChildItem "$src\$dir" -Recurse -File | ForEach-Object {
         $manifest = Get-Content $_.FullName -Raw | ConvertFrom-Json
-        foreach ($layer in @($manifest.config) + @($manifest.layers)) {
-            $name = $layer.digest -replace ':', '-'
-            if ($layer.mediaType -eq 'application/vnd.ollama.image.params') {
-                $params = Get-Content "$src\blobs\$name" -Raw | ConvertFrom-Json
-                if ($params.PSObject.Properties.Name -contains 'num_gpu') {
-                    $params.PSObject.Properties.Remove('num_gpu')
-                    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes(($params | ConvertTo-Json -Compress))
-                    $hash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
-                    $name = "sha256-$hash"
-                    [IO.File]::WriteAllBytes("$dst\blobs\$name", $bytes)
-                    $layer.digest = "sha256:$hash"; $layer.size = $bytes.Length
-                    if ($layer.PSObject.Properties.Name -contains 'from') { $layer.from = $name }
-                }
-            }
-            $wanted[$name] = $true
-        }
+        $null = Update-Manifest $manifest
         $target = Join-Path "$dst\$dir" $_.FullName.Substring("$src\$dir".Length + 1)
         Write-Utf8 $target ($manifest | ConvertTo-Json -Depth 10 -Compress)
     }
 }
-foreach ($name in $wanted.Keys) {
+foreach ($name in @($wanted.Keys)) {
     if (-not (Test-Path "$dst\blobs\$name")) { New-Item -ItemType HardLink -Path "$dst\blobs\$name" -Target "$src\blobs\$name" | Out-Null }
+    if (Test-Path "$src\metadata\$name.json") {
+        New-Item -ItemType Directory -Force "$dst\metadata" | Out-Null
+        if (-not (Test-Path "$dst\metadata\$name.json")) { New-Item -ItemType HardLink -Path "$dst\metadata\$name.json" -Target "$src\metadata\$name.json" | Out-Null }
+    }
 }
 
 # 3. 檢查：不能有個人資料或作者電腦的路徑
 "檢查個人資料…"
-$patterns = '[redacted]', '[redacted]', '[redacted]', 'AnthonyTeng', '[redacted]', 'Anthony-Personal', '\papers\'
+$patterns = '[redacted]', 'Users\[redacted]', 'Users/[redacted]', '[redacted]','[redacted]', 'AnthonyTeng', '[redacted]', 'Anthony-Personal', '\papers\'
 $hits = node "$PSScriptRoot\scan-strings.mjs" $Stage @patterns
 if ($LASTEXITCODE -ne 0) { $hits; throw '打包內容含個人資料或作者路徑，已停止。' }
 
@@ -115,9 +154,9 @@ if ($LASTEXITCODE -ne 0) { $hits; throw '打包內容含個人資料或作者路
 $programZip = "$Out\AI-PaperReader-program-v$version.zip"
 $modelsZip = "$Out\AI-PaperReader-models-v$version.zip"
 Remove-Item $programZip, $modelsZip -ErrorAction SilentlyContinue
-tar.exe -a -c -f $programZip -C "$Stage\program" AI-PaperReader
-if ($LASTEXITCODE -ne 0) { throw '程式包壓縮失敗' }
-tar.exe -c --format zip --options zip:compression=store -f $modelsZip -C "$Stage\models" AI-PaperReader
-if ($LASTEXITCODE -ne 0) { throw '模型包壓縮失敗' }
+# .NET ZipFile writes Zip64 for the multi-GB model files and UTF-8 names (Windows tar.exe crashes on this tree).
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[IO.Compression.ZipFile]::CreateFromDirectory("$Stage\program\AI-PaperReader", $programZip, [IO.Compression.CompressionLevel]::Optimal, $true)
+[IO.Compression.ZipFile]::CreateFromDirectory("$Stage\models\AI-PaperReader", $modelsZip, [IO.Compression.CompressionLevel]::NoCompression, $true)
 Remove-Item $Stage -Recurse -Force
 Get-Item $programZip, $modelsZip | ForEach-Object { '{0}  {1:N1} GB' -f $_.FullName, ($_.Length / 1GB) }
