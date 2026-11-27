@@ -1,5 +1,9 @@
 # Eatastar 本機版本紀錄
 
+## v1.3.0 — 2026-11-27（build 20261127.6，上游 0.1.45）
+
+- 劃詞翻譯提示詞範本（6 組）；Eatastar 開著時模型常駐，關閉時釋放 VRAM（可在 config\ollama.json 設 OLLAMA_KEEP_ALIVE 改回定時釋放）
+
 ## v1.2.0 — 2026-11-27（build 20261127.5，上游 0.1.45）
 
 - context 拉到 64K：Ollama OLLAMA_CONTEXT_LENGTH 65536；文件全文上限 40k token、相關段落 24k token；9B 模型 num_gpu 99 全部在 GPU

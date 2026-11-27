@@ -1,0 +1,133 @@
+From 661bc51b20d97bd90bf4f7ccc588bc17cb3509f4 Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 10:29:22 +0800
+Subject: [PATCH] Keep local models loaded while the reader is open; unload on
+ quit
+
+A server the reader starts gets OLLAMA_KEEP_ALIVE=-1 (config can override)
+and is stopped on quit as before, which frees the GPU memory. When an existing
+server is reused, quitting asks it to unload every loaded model, so nothing
+stays resident after the reader closes, including an orphan left by a crash.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/local-ollama.cjs   | 30 +++++++++++++++++---
+ outputs/client/tests/local-ollama.test.ts | 34 +++++++++++++++++++++++
+ 2 files changed, 60 insertions(+), 4 deletions(-)
+
+diff --git a/outputs/client/desktop/local-ollama.cjs b/outputs/client/desktop/local-ollama.cjs
+index ee7959a..de47c75 100644
+--- a/outputs/client/desktop/local-ollama.cjs
++++ b/outputs/client/desktop/local-ollama.cjs
+@@ -10,6 +10,12 @@
+  *
+  * A server that is already running is reused and left alone; only a server this
+  * process started is stopped when the reader quits.
++ *
++ * Models stay loaded while the reader is open: a server it starts gets
++ * OLLAMA_KEEP_ALIVE=-1 (the config file can override it) and is stopped on quit,
++ * which frees the GPU memory. A reused server keeps its own setting; on quit the
++ * reader asks it to unload whatever is loaded, so nothing stays resident after
++ * the reader closes (an orphaned server left by a crash included).
+  */
+ const { existsSync, readFileSync, mkdirSync, openSync, closeSync } = require('node:fs');
+ const { dirname, join, resolve, parse } = require('node:path');
+@@ -63,8 +69,21 @@ function timestamp(date = new Date()) {
+   return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+ }
+ 
++/** Ask the server to unload every loaded model; returns how many were loaded. */
++async function unloadModels(host, { request = fetch, timeoutMs = 3000 } = {}) {
++  try {
++    const response = await request(host + '/api/ps', { signal: AbortSignal.timeout(timeoutMs) });
++    const models = (await response.json())?.models || [];
++    await Promise.all(models.map(model => request(host + '/api/generate', {
++      method: 'POST', headers: { 'Content-Type': 'application/json' },
++      body: JSON.stringify({ model: model.name, keep_alive: 0 }), signal: AbortSignal.timeout(timeoutMs),
++    }).catch(() => {})));
++    return models.length;
++  } catch { return 0; }
++}
++
+ /** Returns a controller with stop(); never throws, so the reader always opens. */
+-async function startLocalOllama({ startDir, log = () => {}, spawnProcess = spawn, probe = isRunning } = {}) {
++async function startLocalOllama({ startDir, log = () => {}, spawnProcess = spawn, probe = isRunning, request = fetch } = {}) {
+   const idle = { started: false, stop() {} };
+   let config;
+   try {
+@@ -75,7 +94,10 @@ async function startLocalOllama({ startDir, log = () => {}, spawnProcess = spawn
+     log('local-ollama-config-invalid', { message: String(error?.message || error) });
+     return idle;
+   }
+-  if (await probe(config.host)) { log('local-ollama-reused', { host: config.host }); return idle; }
++  if (await probe(config.host)) {
++    log('local-ollama-reused', { host: config.host });
++    return { started: false, async stop() { log('local-ollama-unloaded', { count: await unloadModels(config.host, { request }) }); } };
++  }
+   if (!existsSync(config.executable)) { log('local-ollama-missing', { executable: config.executable }); return idle; }
+ 
+   let output = 'ignore';
+@@ -87,7 +109,7 @@ async function startLocalOllama({ startDir, log = () => {}, spawnProcess = spawn
+       output = logFd;
+     } catch { /* Logging is optional. */ }
+   }
+-  const env = { ...process.env, ...config.env, OLLAMA_HOST: config.host, ...(config.modelsDir ? { OLLAMA_MODELS: config.modelsDir } : {}) };
++  const env = { ...process.env, OLLAMA_KEEP_ALIVE: '-1', ...config.env, OLLAMA_HOST: config.host, ...(config.modelsDir ? { OLLAMA_MODELS: config.modelsDir } : {}) };
+   let child;
+   try {
+     child = spawnProcess(config.executable, ['serve'], { env, windowsHide: true, stdio: ['ignore', output, output] });
+@@ -113,4 +135,4 @@ async function startLocalOllama({ startDir, log = () => {}, spawnProcess = spawn
+   };
+ }
+ 
+-module.exports = { findConfig, loadConfig, startLocalOllama };
++module.exports = { findConfig, loadConfig, startLocalOllama, unloadModels };
+diff --git a/outputs/client/tests/local-ollama.test.ts b/outputs/client/tests/local-ollama.test.ts
+index f8e95e5..e15cfd6 100644
+--- a/outputs/client/tests/local-ollama.test.ts
++++ b/outputs/client/tests/local-ollama.test.ts
+@@ -71,7 +71,41 @@ test('a server it starts gets the configured environment and is stopped as a pro
+     assert.equal(calls[0].env?.OLLAMA_MODELS, join(dir.base, 'models'));
+     assert.equal(calls[0].env?.OLLAMA_NO_CLOUD, '1');
+     assert.equal(calls[0].env?.OLLAMA_HOST, 'http://127.0.0.1:11434');
++    assert.equal(calls[0].env?.OLLAMA_KEEP_ALIVE, '-1'); // models stay loaded until the reader quits
+     controller.stop();
+     if (process.platform === 'win32') assert.deepEqual(calls[1].args, ['/PID', '4242', '/T', '/F']);
+   } finally { dir.close(); }
+ });
++
++test('a configured keep-alive overrides the default for a server it starts', async () => {
++  let env: Record<string, string> | undefined;
++  const spawnProcess = (_file: string, _args: string[], options: { env?: Record<string, string> }) => { env = options.env; return { pid: 1, exitCode: null, killed: false, on() {}, kill() {} }; };
++  const dir = layout({ ...sample, env: { OLLAMA_KEEP_ALIVE: '10m' } });
++  try {
++    await startLocalOllama({ startDir: dir.appDir, spawnProcess, probe: async () => false });
++    assert.equal(env?.OLLAMA_KEEP_ALIVE, '10m');
++  } finally { dir.close(); }
++});
++
++test('quitting with a reused server unloads every loaded model and spawns nothing', async () => {
++  const requests: { url: string; body?: string }[] = [];
++  const request = async (url: string, init: { body?: string } = {}) => {
++    requests.push({ url, body: init.body });
++    return { json: async () => ({ models: [{ name: 'qwen3.5-9b-nothink:latest' }, { name: 'qwen3.5:4b' }] }) };
++  };
++  const spawned: string[] = [];
++  const dir = layout(sample);
++  try {
++    const controller = await startLocalOllama({ startDir: dir.appDir, spawnProcess: (file: string) => { spawned.push(file); }, probe: async () => true, request });
++    assert.equal(controller.started, false);
++    await controller.stop();
++    assert.equal(requests[0].url, 'http://127.0.0.1:11434/api/ps');
++    assert.deepEqual(requests.slice(1).map(item => JSON.parse(item.body!)), [{ model: 'qwen3.5-9b-nothink:latest', keep_alive: 0 }, { model: 'qwen3.5:4b', keep_alive: 0 }]);
++    assert.deepEqual(spawned, []);
++  } finally { dir.close(); }
++});
++
++test('an unreachable server does not block quitting', async () => {
++  const { unloadModels } = require('../desktop/local-ollama.cjs');
++  assert.equal(await unloadModels('http://127.0.0.1:11434', { request: async () => { throw new Error('ECONNREFUSED'); } }), 0);
++});
+-- 
+2.56.0.windows.4
+
