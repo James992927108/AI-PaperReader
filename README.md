@@ -101,6 +101,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-eatastar.ps1 -Bump minor 
 | 型別檢查 | `node_modules\.bin\tsc -b` | |
 | 端到端（E2E） | `pnpm e2e` | Playwright 操作已部署的 `apps\eatastar`，用全新的暫存資料夾（`MARGIN_USER_DATA`），不碰你的閱讀資料；要先 build，會實際用本機模型翻譯與聊天，約 2 分鐘 |
 | pdf2zh worker | `apps\pdf2zh\Scripts\python.exe -m unittest discover -s scripts\tests`（在本資料夾） | |
+| 打包與發版腳本 | `powershell -ExecutionPolicy Bypass -File scripts\tests\test-scripts.ps1`（在本資料夾） | `scripts\share-lib.ps1` 的模型參數改寫、Python 位置、可攜版埠、zip、發版 tag；用暫存資料夾與暫存 git repo |
 
 E2E 涵蓋：開 PDF 後背景翻譯開始、原文｜譯文切換停在同一頁、譯文連續捲動頁碼跟著走、譯文模式不能框選圖片、關掉背景翻譯後不再開新批次、對話字體重開後仍記得、本機模型回答聊天。要測其他位置的副本（例如可攜版）：`$env:PAPERREADER_ROOT='D:\某處\AI-PaperReader'; pnpm e2e`。
 

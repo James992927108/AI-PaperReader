@@ -15,6 +15,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\build-env.ps1"
+. "$PSScriptRoot\share-lib.ps1"
 $Root   = Split-Path -Parent $PSScriptRoot
 $Client = "$Root\src\eatastar\outputs\client"
 $App    = "$Root\apps\eatastar"
@@ -68,10 +69,6 @@ if ($Note) {
 
 # 5. 改版號時：commit 版本號並打 tag
 if ($Bump -ne 'none') {
-    $repo = Join-Path $Root 'src\eatastar'
-    git -C $repo commit -q -m "Release v$ver" -- outputs/client/package.json
-    if ($LASTEXITCODE -ne 0) { throw "commit 版本號失敗（$repo）" }
-    git -C $repo tag -a "v$ver" -m "Eatastar v$ver"
-    if ($LASTEXITCODE -ne 0) { throw "打 tag v$ver 失敗（$repo）" }
+    New-ReleaseTag (Join-Path $Root 'src\eatastar') $ver
     "已 commit 並打 tag v$ver（src\eatastar）"
 }
