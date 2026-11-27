@@ -1,0 +1,68 @@
+From 819efe0f1901d952a4259327cba89579d98fca46 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 15:19:02 +0800
+Subject: [PATCH] Server: model activity count cannot leak when a chat response
+ fails to start
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/server/app.mjs                 | 10 +++++++--
+ .../tests/page-translation-bridge.test.ts     | 21 +++++++++++++++++++
+ 2 files changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/outputs/client/server/app.mjs b/outputs/client/server/app.mjs
+index 48f53b0..107bdb8 100644
+--- a/outputs/client/server/app.mjs
++++ b/outputs/client/server/app.mjs
+@@ -207,8 +207,14 @@ export function createAppServer({ env = process.env, distDir = resolve('dist'),
+         const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+         const disconnected = () => controller.abort();
+         res.once('close', disconnected);
+-        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+-        res.flushHeaders();
++        try {
++          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
++          res.flushHeaders();
++        } catch (error) {
++          // The count pauses background page translation; a leaked +1 would pause it for good.
++          reportActivity(-1); clearTimeout(timeout); res.off('close', disconnected);
++          throw error;
++        }
+         const send = data => {
+           if (data.type === 'done') { outcome = 'complete'; failureCode = 'COMPLETE'; }
+           if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(data)}\n\n`);
+diff --git a/outputs/client/tests/page-translation-bridge.test.ts b/outputs/client/tests/page-translation-bridge.test.ts
+index bf8cc6d..fa5c3e9 100644
+--- a/outputs/client/tests/page-translation-bridge.test.ts
++++ b/outputs/client/tests/page-translation-bridge.test.ts
+@@ -91,6 +91,27 @@ test('model activity is counted around chat requests, including aborted ones', a
+   } finally { server.closeAllConnections(); server.close(); }
+ });
+ 
++test('model activity returns to zero when the response cannot even start', async () => {
++  const { ServerResponse } = await import('node:http');
++  const activity: number[] = [];
++  const server: Server = createAppServer({ env: {}, demoDuration: 50, onModelActivity: (count: number) => activity.push(count) });
++  server.listen(0, '127.0.0.1'); await once(server, 'listening');
++  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
++  const original = ServerResponse.prototype.writeHead;
++  let thrown = false;
++  ServerResponse.prototype.writeHead = function (this: any, ...args: any[]) {
++    if (!thrown && args[0] === 200 && String(args[1]?.['Content-Type'] || '').startsWith('text/event-stream')) { thrown = true; throw new Error('socket gone'); }
++    return (original as any).apply(this, args);
++  } as any;
++  try {
++    const body = JSON.stringify({ kind: 'main', messages: [{ role: 'user', content: 'hi' }] });
++    await fetch(base + '/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(3000) }).then(r => r.text()).catch(() => {});
++    for (let i = 0; i < 50 && activity.at(-1) !== 0; i++) await new Promise(resolve => setTimeout(resolve, 10));
++    assert.ok(thrown);
++    assert.equal(activity.at(-1), 0);
++  } finally { ServerResponse.prototype.writeHead = original; server.closeAllConnections(); server.close(); }
++});
++
+ test('idle reaches the controller only for a document that was opened', async () => {
+   const controller: any = fakeController();
+   controller.idle = (...args: unknown[]) => controller.calls.push(['idle', ...args]);
+-- 
+2.56.0.windows.4
+

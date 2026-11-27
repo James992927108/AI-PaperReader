@@ -1,0 +1,70 @@
+From 8cedf05c8af31299be9b858cecdc7389f1d6622f Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 15:14:26 +0800
+Subject: [PATCH] Page translation store: serialize index updates per document
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../client/desktop/page-translation-store.cjs  | 14 ++++++++++++--
+ .../tests/page-translation-store.test.ts       | 18 ++++++++++++++++++
+ 2 files changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/outputs/client/desktop/page-translation-store.cjs b/outputs/client/desktop/page-translation-store.cjs
+index 2320070..5f65e42 100644
+--- a/outputs/client/desktop/page-translation-store.cjs
++++ b/outputs/client/desktop/page-translation-store.cjs
+@@ -1,5 +1,5 @@
+ /**
+- * Local patch: on-disk store for rolling page translation.
++ * On-disk store for rolling page translation.
+  *
+  *   <directory>/<sha256>/source.pdf            the original, verified against its hash
+  *   <directory>/<sha256>/batch-<a>-<b>.pdf     translated pages a..b (1-based) only, in order
+@@ -38,7 +38,17 @@ function createPageTranslationStore({ directory, limitBytes, now = Date.now }) {
+     done: Object.keys(index.pages).map(Number).sort((a, b) => a - b),
+     failed: [...index.failed].sort((a, b) => a - b),
+   });
+-  const update = async (hash, change) => { const index = await readIndex(hash); change(index); await writeIndex(hash, index); return index; };
++  // One queue per document: concurrent read-modify-write would lose updates, and two renames
++  // onto the same index.json fail with EPERM on Windows.
++  const queues = new Map();
++  const update = (hash, change) => {
++    const run = (queues.get(hash) || Promise.resolve()).catch(() => {}).then(async () => {
++      const index = await readIndex(hash); change(index); await writeIndex(hash, index); return index;
++    });
++    queues.set(hash, run);
++    void run.finally(() => { if (queues.get(hash) === run) queues.delete(hash); }).catch(() => {});
++    return run;
++  };
+ 
+   return {
+     sourcePath: hash => join(folder(hash), 'source.pdf'),
+diff --git a/outputs/client/tests/page-translation-store.test.ts b/outputs/client/tests/page-translation-store.test.ts
+index 8dfe11d..c680b98 100644
+--- a/outputs/client/tests/page-translation-store.test.ts
++++ b/outputs/client/tests/page-translation-store.test.ts
+@@ -81,3 +81,21 @@ test('pruning removes the least recently opened document but never the one being
+     assert.equal(existsSync(store.sourcePath(otherHash)), true);
+   } finally { dir.close(); }
+ });
++
++test('concurrent index updates for one document are all kept', async () => {
++  const { directory: dir, close } = folder();
++  try {
++    const store = createPageTranslationStore({ directory: dir, limitBytes: 1e9 });
++    const hash = sha(source);
++    await store.open(hash, source);
++    const batch = (a: number) => join(dir, hash, `batch-${a + 1}-${a + 1}.pdf`);
++    for (let page = 0; page < 8; page++) writeFileSync(batch(page), 'B');
++    await Promise.all([
++      ...[0, 1, 2, 3, 4, 5, 6, 7].map(page => store.recordBatch(hash, [page], batch(page))),
++      store.recordFailure(hash, [20]), store.recordFailure(hash, [21]),
++    ]);
++    const reopened = await createPageTranslationStore({ directory: dir, limitBytes: 1e9 }).open(hash);
++    assert.deepEqual(reopened.done, [0, 1, 2, 3, 4, 5, 6, 7]);
++    assert.deepEqual(reopened.failed, [20, 21]);
++  } finally { close(); }
++});
+-- 
+2.56.0.windows.4
+

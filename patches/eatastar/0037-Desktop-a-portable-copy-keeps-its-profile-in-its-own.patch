@@ -1,0 +1,143 @@
+From 39236daa8a58b80d212633d8f3420a55578bdd0a Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 15:42:25 +0800
+Subject: [PATCH] Desktop: a portable copy keeps its profile in its own data
+ folder
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/local-ollama.cjs      | 12 +++++++++++-
+ outputs/client/desktop/main.cjs              |  8 ++++++--
+ outputs/client/tests/desktop-startup.test.ts | 10 ++++++++--
+ outputs/client/tests/local-ollama.test.ts    | 13 ++++++++++++-
+ 4 files changed, 37 insertions(+), 6 deletions(-)
+
+diff --git a/outputs/client/desktop/local-ollama.cjs b/outputs/client/desktop/local-ollama.cjs
+index cdfde6e..e9389c9 100644
+--- a/outputs/client/desktop/local-ollama.cjs
++++ b/outputs/client/desktop/local-ollama.cjs
+@@ -35,6 +35,16 @@ function findConfig(startDir, levels = 3, name = 'ollama.json') {
+   return null;
+ }
+ 
++/** Data folder of a portable copy (config/portable.json, written by pack-share.ps1), or null. */
++function findPortableDataDir(startDir) {
++  const configPath = findConfig(startDir, 3, 'portable.json');
++  if (!configPath) return null;
++  try {
++    const { dataDir } = JSON.parse(readFileSync(configPath, 'utf8'));
++    return typeof dataDir === 'string' && dataDir ? resolve(dirname(configPath), dataDir) : null;
++  } catch { return null; }
++}
++
+ function loadConfig(configPath) {
+   const raw = JSON.parse(readFileSync(configPath, 'utf8'));
+   const base = dirname(configPath);
+@@ -133,4 +143,4 @@ async function startLocalOllama({ startDir, log = () => {}, spawnProcess = spawn
+   };
+ }
+ 
+-module.exports = { findConfig, loadConfig, startLocalOllama, unloadModels };
++module.exports = { findConfig, findPortableDataDir, loadConfig, startLocalOllama, unloadModels };
+diff --git a/outputs/client/desktop/main.cjs b/outputs/client/desktop/main.cjs
+index da95218..d6d3604 100644
+--- a/outputs/client/desktop/main.cjs
++++ b/outputs/client/desktop/main.cjs
+@@ -1,6 +1,6 @@
+ const { app, BrowserWindow, Menu, dialog, session, shell, safeStorage, ipcMain } = require('electron');
+ const { join, resolve, dirname } = require('node:path');
+-const { startLocalOllama, findConfig, loadConfig } = require('./local-ollama.cjs');
++const { startLocalOllama, findConfig, findPortableDataDir, loadConfig } = require('./local-ollama.cjs');
+ const { createPageTranslation, createWorkerProcess, loadPdf2zhConfig } = require('./page-translation.cjs');
+ const { createPageTranslationStore } = require('./page-translation-store.cjs');
+ const { randomBytes } = require('node:crypto');
+@@ -17,11 +17,15 @@ const packaged = app.isPackaged || desktopDistribution === true;
+ const smoke = process.argv.includes('--smoke-test');
+ const interactiveSmoke = smoke && process.argv.includes('--interactive');
+ const hiddenSmoke = smoke && process.argv.includes('--hidden');
++let portable;
++const portableDataDir = () => portable !== undefined ? portable : (portable = typeof process.execPath === 'string' ? findPortableDataDir(dirname(process.execPath)) : null);
+ const profile = smoke
+   ? process.env.MARGIN_TEST_USER_DATA ? resolve(process.env.MARGIN_TEST_USER_DATA) : join(app.getPath('temp'), `LearnSomethingSmoke-${process.pid}`)
+   // MARGIN_USER_DATA runs a normal (non-smoke) start against an isolated profile,
+   // so end-to-end tests never touch the reader's own library.
+-  : process.env.MARGIN_USER_DATA ? resolve(process.env.MARGIN_USER_DATA) : join(app.getPath('appData'), 'MarginChat');
++  : process.env.MARGIN_USER_DATA ? resolve(process.env.MARGIN_USER_DATA)
++  // A portable copy keeps its library inside its own folder however the exe is started.
++  : portableDataDir() ? join(portableDataDir(), 'MarginChat') : join(app.getPath('appData'), 'MarginChat');
+ // Keep the original profile and app identity so upgrades retain chats and keys.
+ app.setName('AI-Embedded Paper PDF Reader');
+ app.setPath('userData', profile);
+diff --git a/outputs/client/tests/desktop-startup.test.ts b/outputs/client/tests/desktop-startup.test.ts
+index 437681e..9f2d4d2 100644
+--- a/outputs/client/tests/desktop-startup.test.ts
++++ b/outputs/client/tests/desktop-startup.test.ts
+@@ -60,7 +60,7 @@ function startupHarness(options: { writeFails?: boolean; existingSize?: number }
+ }
+ 
+ type CodeCacheState = { build?: string; clearCalls: number; fail?: boolean };
+-type HarnessOptions = { env?: Record<string, string>; smoke?: boolean; ownsLock?: boolean; listenAutomatically?: boolean; codeCache?: CodeCacheState };
++type HarnessOptions = { portableDataDir?: string; env?: Record<string, string>; smoke?: boolean; ownsLock?: boolean; listenAutomatically?: boolean; codeCache?: CodeCacheState };
+ 
+ function mainHarness(options: HarnessOptions = {}) {
+   const startup = startupHarness();
+@@ -79,6 +79,7 @@ function mainHarness(options: HarnessOptions = {}) {
+     argv: options.smoke ? ['MarginChat.exe', '--smoke-test'] : ['MarginChat.exe'],
+     env: { ...(options.smoke ? { MARGIN_TEST_USER_DATA: 'C:/virtual/smoke', MARGIN_SMOKE_REPORT: 'C:/virtual/report.json' } : {}), ...options.env },
+     pid: 1234,
++    execPath: 'C:/pack/apps/eatastar/Reader.exe',
+   });
+   const app = Object.assign(new EventEmitter(), {
+     isPackaged: true,
+@@ -154,7 +155,7 @@ function mainHarness(options: HarnessOptions = {}) {
+       if (id === './profile-store.cjs') return { createProfileStore: () => ({ persistence: 'configuration', load: () => null, save() {} }) };
+       if (id === './model-network.cjs') return require('../desktop/model-network.cjs');
+       if (id === './request-log.cjs') return { createRequestLog: () => ({ write() {} }) };
+-      if (id === './local-ollama.cjs') return { startLocalOllama: async () => ({ started: false, stop() {} }) };
++      if (id === './local-ollama.cjs') return { startLocalOllama: async () => ({ started: false, stop() {} }), findPortableDataDir: () => options.portableDataDir ?? null };
+       if (id === './page-translation.cjs') return { loadPdf2zhConfig: () => null, createPageTranslation() { throw new Error('not configured'); }, createWorkerProcess() { throw new Error('not configured'); } };
+       if (id === './page-translation-store.cjs') return { createPageTranslationStore() { throw new Error('not configured'); } };
+       if (id === './backup-store.cjs') return { createBackupStore: () => ({ list: async () => [], read: async () => '', write: async () => ({}) }) };
+@@ -411,6 +412,11 @@ test('startup deadlines preserve results and rejection errors while always clear
+   assert.equal(startup.cleared.length, 3);
+ });
+ 
++test('a portable copy stores its profile in its own data folder, wherever the exe is started from', () => {
++  assert.equal(mainHarness({ portableDataDir: 'C:/pack/data' }).paths.get('userData'), join('C:/pack/data', 'MarginChat'));
++  assert.equal(mainHarness({ portableDataDir: 'C:/pack/data', env: { MARGIN_USER_DATA: 'C:/virtual/e2e' } }).paths.get('userData'), require('node:path').resolve('C:/virtual/e2e'));
++});
++
+ test('MARGIN_USER_DATA points a normal start at an isolated profile for end-to-end tests', () => {
+   assert.equal(mainHarness().paths.get('userData'), join('C:/virtual/app-data', 'MarginChat'));
+   assert.equal(mainHarness({ env: { MARGIN_USER_DATA: 'C:/virtual/e2e-profile' } }).paths.get('userData'), require('node:path').resolve('C:/virtual/e2e-profile'));
+diff --git a/outputs/client/tests/local-ollama.test.ts b/outputs/client/tests/local-ollama.test.ts
+index e15cfd6..5b09900 100644
+--- a/outputs/client/tests/local-ollama.test.ts
++++ b/outputs/client/tests/local-ollama.test.ts
+@@ -6,7 +6,7 @@ import { join } from 'node:path';
+ import { createRequire } from 'node:module';
+ 
+ const require = createRequire(import.meta.url);
+-const { findConfig, loadConfig, startLocalOllama } = require('../desktop/local-ollama.cjs');
++const { findConfig, loadConfig, startLocalOllama, findPortableDataDir } = require('../desktop/local-ollama.cjs');
+ 
+ function layout(config?: object) {
+   const root = fileURLToPath(new URL('../../../work/local-ollama-tests/', import.meta.url));
+@@ -109,3 +109,14 @@ test('an unreachable server does not block quitting', async () => {
+   const { unloadModels } = require('../desktop/local-ollama.cjs');
+   assert.equal(await unloadModels('http://127.0.0.1:11434', { request: async () => { throw new Error('ECONNREFUSED'); } }), 0);
+ });
++
++test('a portable copy keeps its data next to the app', () => {
++  const dir = layout(sample);
++  try {
++    assert.equal(findPortableDataDir(dir.appDir), null);
++    writeFileSync(join(dir.base, 'config', 'portable.json'), JSON.stringify({ dataDir: '../data' }));
++    assert.equal(findPortableDataDir(dir.appDir), join(dir.base, 'data'));
++    writeFileSync(join(dir.base, 'config', 'portable.json'), '{ broken');
++    assert.equal(findPortableDataDir(dir.appDir), null);
++  } finally { dir.close(); }
++});
+-- 
+2.56.0.windows.4
+

@@ -1,0 +1,46 @@
+From 55c023d7c7ad6e77eda308451219904dbd9acc5e Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 15:19:43 +0800
+Subject: [PATCH] Reader: no figure selection in the translated view
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/src/components/DocumentReader.tsx | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/outputs/client/src/components/DocumentReader.tsx b/outputs/client/src/components/DocumentReader.tsx
+index 9e776d4..ba9eeaf 100644
+--- a/outputs/client/src/components/DocumentReader.tsx
++++ b/outputs/client/src/components/DocumentReader.tsx
+@@ -90,7 +90,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+   const rootRef = useRef<HTMLElement>(null), viewportRef = useRef<HTMLDivElement>(null), textRef = useRef<HTMLElement>(null);
+   const toggleFigure = useCallback(() => { setFigureSelecting(value => !value); annotationProps.onOpen(null); }, [annotationProps.onOpen]);
+   useEffect(() => {
+-    if (!pdf || view !== 'original' || !onFigureAsk || annotationProps.disabled) return;
++    if (!pdf || view !== 'original' || !onFigureAsk || annotationProps.disabled || translated) return;
+     const keydown = (event: KeyboardEvent) => {
+       if (event.defaultPrevented || event.repeat || event.isComposing || event.code !== 'KeyA' || !event.ctrlKey || !event.altKey || event.shiftKey || event.metaKey || event.getModifierState('AltGraph')) return;
+       if (document.querySelector('dialog[open], .reader-settings') || !rootRef.current?.getClientRects().length) return;
+@@ -99,7 +99,9 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+     };
+     document.addEventListener('keydown', keydown);
+     return () => document.removeEventListener('keydown', keydown);
+-  }, [pdf, view, onFigureAsk, annotationProps.disabled, toggleFigure]);
++  }, [pdf, view, onFigureAsk, annotationProps.disabled, toggleFigure, translated]);
++  // Figures are selected on the original page; the translated view is read-only.
++  useEffect(() => { if (translated) setFigureSelecting(false); }, [translated]);
+   const detachedPopup = useRef<HTMLDivElement>(null);
+   const pageInputRef = useRef<HTMLInputElement>(null), slots = useRef(new Map<number, HTMLDivElement>());
+   const registerSlot = useCallback((index: number, element: HTMLDivElement | null) => { if (element) slots.current.set(index, element); else slots.current.delete(index); }, []);
+@@ -417,7 +419,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+   const palette = readerTheme(paper, ink) as CSSProperties;
+   const detached = !continuous && openedPage >= 0 && openedPage !== pageIndex ? annotationProps.annotations.find(annotation => annotation.id === annotationProps.openAnnotationId && annotation.deletedAt === undefined && !annotation.figure) : undefined;
+   return <section ref={rootRef} className="document-reader" role="region" aria-label={t("文档阅读：{0}", [source.name])} data-testid="document-reader" data-reader-focused={focused} data-reader-figure={!!openedFigure && figureDocked} data-figure-layout={figureStacked ? 'stacked' : 'side'} data-reader-dark={colorLuminance(paper) < .25 ? 'true' : 'false'} data-reader-narrow={narrow} data-reader-layout={continuous ? 'continuous' : 'paged'} style={palette}>
+-    <ReaderToolbar figureSelecting={figureSelecting} onToggleFigure={pdf && onFigureAsk ? toggleFigure : undefined} onReturnFromLink={linkHistory.length ? returnFromLink : undefined} contextMode={contextMode} onContextMode={onContextMode} relevantContext={usesRelevantContext(source, contextMode)} onOpenFile={onOpenFile} name={source.name} kind={source.kind} pageCount={source.pages.length} pageIndex={pageIndex} pageInput={pageInput} pageInputRef={pageInputRef} onPageInput={setPageInput} onCommitPage={commitPage} onPage={selectPage} zoom={zoom} onZoom={changeZoom} view={view} onView={switchView} translation={pageTranslation && ptHash ? { active: translated, status: pageStatus(ptStatus, pageIndex), background, onToggle: toggleTranslated, onRetry: () => { void pageTranslation.retry(ptHash, pageIndex).catch(() => {}); }, onBackground: value => { setBackground(value); saveBackgroundTranslation(value); } } : undefined} layout={layout} onLayout={switchLayout} appearance={appearance} onAppearance={value => { setCompareOriginal(false); setAppearance(value); }} saved={appearanceSaved && positionSaved} compareOriginal={compareOriginal} onCompareOriginal={() => setCompareOriginal(value => !value)} navigationOpen={navigationOpen} onToggleNavigation={() => setNavigationOpen(value => !value)} focused={focused} onToggleFocus={() => { flush(); onToggleFocus(); }} onClose={() => { flush(); onClose(); }} modelLabel={modelLabel} onOpenModelSettings={onOpenModelSettings} onBackup={onBackup} />
++    <ReaderToolbar figureSelecting={figureSelecting} onToggleFigure={pdf && onFigureAsk && !translated ? toggleFigure : undefined} onReturnFromLink={linkHistory.length ? returnFromLink : undefined} contextMode={contextMode} onContextMode={onContextMode} relevantContext={usesRelevantContext(source, contextMode)} onOpenFile={onOpenFile} name={source.name} kind={source.kind} pageCount={source.pages.length} pageIndex={pageIndex} pageInput={pageInput} pageInputRef={pageInputRef} onPageInput={setPageInput} onCommitPage={commitPage} onPage={selectPage} zoom={zoom} onZoom={changeZoom} view={view} onView={switchView} translation={pageTranslation && ptHash ? { active: translated, status: pageStatus(ptStatus, pageIndex), background, onToggle: toggleTranslated, onRetry: () => { void pageTranslation.retry(ptHash, pageIndex).catch(() => {}); }, onBackground: value => { setBackground(value); saveBackgroundTranslation(value); } } : undefined} layout={layout} onLayout={switchLayout} appearance={appearance} onAppearance={value => { setCompareOriginal(false); setAppearance(value); }} saved={appearanceSaved && positionSaved} compareOriginal={compareOriginal} onCompareOriginal={() => setCompareOriginal(value => !value)} navigationOpen={navigationOpen} onToggleNavigation={() => setNavigationOpen(value => !value)} focused={focused} onToggleFocus={() => { flush(); onToggleFocus(); }} onClose={() => { flush(); onClose(); }} modelLabel={modelLabel} onOpenModelSettings={onOpenModelSettings} onBackup={onBackup} />
+     {figureSelecting && <div className="figure-selection-hint" role="status">{t('框选整图，随后可画圈提问；按 Esc 或 Ctrl+Alt+A 取消。')}</div>}
+     <div className="document-reader-body">
+       <ReaderNavigation open={navigationOpen} source={source} annotations={annotationProps.annotations} pageIndex={pageIndex} outline={outline} outlineLoading={loading || outlineLoading} outlineError={outlineError || Boolean(fileError)} outlineTruncated={outlineTruncated} onClose={() => setNavigationOpen(false)} onPage={selectPage} onSearch={selectSearch} onClearSearch={clearSearch} onAnnotation={selectAnnotation} />
+-- 
+2.56.0.windows.4
+

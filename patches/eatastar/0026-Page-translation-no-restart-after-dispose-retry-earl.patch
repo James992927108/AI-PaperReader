@@ -1,0 +1,248 @@
+From 7e79c2dd7d7612235002b3208d9337f4fea4f71b Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 15:13:56 +0800
+Subject: [PATCH] Page translation: no restart after dispose, retry earlier
+ failures, re-translate missing files, waiting log
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/page-translation.cjs   | 63 ++++++++++++-------
+ outputs/client/tests/page-translation.test.ts | 56 ++++++++++++++++-
+ 2 files changed, 92 insertions(+), 27 deletions(-)
+
+diff --git a/outputs/client/desktop/page-translation.cjs b/outputs/client/desktop/page-translation.cjs
+index 580f57b..51d3ae4 100644
+--- a/outputs/client/desktop/page-translation.cjs
++++ b/outputs/client/desktop/page-translation.cjs
+@@ -1,12 +1,10 @@
+ /**
+- * Local patch: rolling page translation. While a PDF is read, the current page and the
+- * four after it are translated in the background by a resident pdf2zh worker
+- * (scripts/pdf2zh-worker.py in the parent folder), one batch at a time.
++ * Rolling page translation: while a PDF is read, the current page and the four after it
++ * are translated by a resident pdf2zh worker (scripts/pdf2zh-worker.py), one batch at a time.
+  *
+- * Enabled only when config/pdf2zh.json is found next to config/ollama.json.
+- * No batch starts while a model answer is streaming (chat first) or the window is hidden.
+- * Two worker crashes in a row stop automatic translation for this session; an explicit
+- * retry still works.
++ * Enabled only when config/pdf2zh.json is found. No batch starts while a model answer is
++ * streaming (chat first) or the window is hidden. Two worker crashes in a row stop automatic
++ * translation for this session; an explicit retry still works.
+  */
+ const { spawn } = require('node:child_process');
+ const { readFileSync } = require('node:fs');
+@@ -30,7 +28,7 @@ function loadPdf2zhConfig(startDir) {
+   };
+ }
+ 
+-/** Spawns the worker; stdout lines that are not JSON objects (library chatter) are ignored. */
++/** Stdout lines that are not JSON objects (library chatter) are ignored. */
+ function createWorkerProcess(config, { env = process.env, spawnProcess = spawn } = {}) {
+   const child = spawnProcess(config.python, [config.worker, '--config', config.configPath], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+   let onMessage = () => {}, onExit = () => {}, buffer = '';
+@@ -56,15 +54,22 @@ function createWorkerProcess(config, { env = process.env, spawnProcess = spawn }
+   };
+ }
+ 
+-function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus, log = () => {} }) {
++function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus, log = () => {}, now = Date.now }) {
+   const docs = new Map();
+-  let active = null, worker = null, ready = false, running = null, crashes = 0, stopped = false;
++  let active = null, worker = null, ready = false, running = null, crashes = 0, stopped = false, disposed = false;
++  let startedAt = 0, waitingFor = null;
+ 
+   const emit = () => {
+     const doc = active && docs.get(active);
+     if (!doc) return;
+     onStatus({ hash: active, done: [...doc.done].sort((a, b) => a - b), running: running?.hash === active ? [...running.pages] : [], failed: [...doc.failed].sort((a, b) => a - b), stopped });
+   };
++  const storeError = error => log('page-translation-store-error', { code: error?.code || 'UNKNOWN' });
++  // Logged once per change, so startup.log shows why nothing is being translated.
++  const waiting = reason => {
++    if (reason !== waitingFor && reason) log('page-translation-waiting', { reason });
++    waitingFor = reason;
++  };
+   const stillUseful = () => {
+     const doc = docs.get(active);
+     if (!running || !doc || running.hash !== active) return false;
+@@ -78,14 +83,14 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+   function ensureWorker() {
+     if (worker) return;
+     const current = startWorker();
+-    worker = current; ready = false;
++    worker = current; ready = false; startedAt = now();
++    log('page-translation-worker-start');
+     current.onMessage(message => { if (worker === current) void handle(message); });
+     current.onExit(() => {
+       if (worker !== current) return;
+       const wasReady = ready;
+       worker = null; ready = false;
+-      // Any exit we did not ask for is a crash, including one before "ready" (broken
+-      // venv, missing model), so a bad setup cannot respawn Python on every page turn.
++      // Exits before "ready" count too, so a broken setup cannot respawn Python on every page turn.
+       log('page-translation-worker-exit', { pages: running?.pages.length ?? 0, ready: wasReady });
+       running = null; crashes++; if (crashes >= 2) stopped = true;
+       emit();
+@@ -93,22 +98,25 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+   }
+ 
+   function pump() {
+-    if (running) return;
++    if (running || disposed) return;
+     const doc = active && docs.get(active);
+-    if (!doc || isBusy() || !isVisible()) return;
++    if (!doc) return;
++    if (isBusy()) return waiting('busy');
++    if (!isVisible()) return waiting('hidden');
+     let pages = [];
+     if (doc.wanted !== null && !doc.done.has(doc.wanted)) pages = [doc.wanted];
+     else if (doc.auto && !stopped) pages = nextBatch({ current: doc.current, pageCount: doc.pageCount, done: doc.done, blocked: doc.failed });
+-    if (!pages.length) return;
++    if (!pages.length) return waiting(stopped && doc.auto ? 'stopped' : null);
+     ensureWorker();
+-    if (!ready) return;
++    if (!ready) return waiting('starting');
++    waiting(null);
+     running = { id: randomUUID(), hash: active, pages, cancelled: false, output: store.batchPath(active, pages) };
+     worker.send({ id: running.id, source: store.sourcePath(active), pages, output: running.output });
+     emit();
+   }
+ 
+   async function handle(message) {
+-    if (message?.ready === true) { ready = true; pump(); return; }
++    if (message?.ready === true) { ready = true; log('page-translation-worker-ready', { ms: now() - startedAt }); pump(); return; }
+     if (!running || message?.id !== running.id) return;
+     const finished = running, doc = docs.get(finished.hash);
+     try {
+@@ -122,9 +130,8 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+         await store.recordFailure(finished.hash, finished.pages);
+       }
+     } catch (error) {
+-      // A store error (e.g. Windows EPERM on rename) must never reach unhandledRejection,
+-      // which would quit the reader without saving; the batch can be redone later.
+-      log('page-translation-store-error', { code: error?.code || 'UNKNOWN' });
++      // Must never reach unhandledRejection, which quits the reader without saving.
++      storeError(error);
+     } finally {
+       if (doc.wanted !== null && finished.pages.includes(doc.wanted) && !message.cancelled) doc.wanted = null;
+       running = null;
+@@ -136,7 +143,9 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+   return {
+     async open(hash, bytes, pageCount) {
+       const saved = await store.open(hash, bytes);
+-      docs.set(hash, { pageCount, done: new Set(saved.done), failed: new Set(saved.failed), current: 0, auto: false, wanted: null });
++      // Earlier failures are shown again only if they fail again: the cause (model not loaded,
++      // VRAM full) is usually gone in a new session.
++      docs.set(hash, { pageCount, done: new Set(saved.done), failed: new Set(), current: 0, auto: false, wanted: null });
+       await store.prune(hash).catch(() => 0);
+     },
+     setPage(hash, page, { auto }) {
+@@ -149,7 +158,7 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+       const doc = docs.get(hash);
+       if (!doc) return;
+       active = hash; doc.failed.delete(page); doc.wanted = page;
+-      void store.clearFailure(hash, page).catch(error => log('page-translation-store-error', { code: error?.code || 'UNKNOWN' }));
++      void store.clearFailure(hash, page).catch(storeError);
+       cancelIfStale(); emit(); pump();
+     },
+     /** The reader no longer wants pages of this document (closed, background off, not shown). */
+@@ -159,9 +168,15 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+       doc.auto = false; doc.wanted = null;
+       cancelIfStale(); emit();
+     },
+-    read: (hash, page) => store.readPage(hash, page),
++    async read(hash, page) {
++      const result = await store.readPage(hash, page);
++      const doc = docs.get(hash);
++      if (!result && doc?.done.delete(page)) { emit(); pump(); }
++      return result;
++    },
+     kick() { pump(); },
+     async dispose() {
++      disposed = true;
+       if (running) worker?.send({ cancel: running.id });
+       worker?.kill(); worker = null; running = null;
+     },
+diff --git a/outputs/client/tests/page-translation.test.ts b/outputs/client/tests/page-translation.test.ts
+index 175f9cb..83b64af 100644
+--- a/outputs/client/tests/page-translation.test.ts
++++ b/outputs/client/tests/page-translation.test.ts
+@@ -32,7 +32,8 @@ function memoryStore(initial: Record<string, number[]> = {}) {
+ function harness({ store = memoryStore(), busy = false, visible = true } = {}) {
+   const workers: any[] = [];
+   const statuses: any[] = [];
+-  const state = { busy, visible };
++  const logs: any[] = [];
++  const state = { busy, visible, now: 1000 };
+   const startWorker = () => {
+     const worker: any = { sent: [] as any[], killed: false, handlers: {} as any };
+     worker.send = (message: any) => worker.sent.push(message);
+@@ -44,9 +45,9 @@ function harness({ store = memoryStore(), busy = false, visible = true } = {}) {
+     workers.push(worker);
+     return worker;
+   };
+-  const controller = createPageTranslation({ store, startWorker, isBusy: () => state.busy, isVisible: () => state.visible, onStatus: (status: any) => statuses.push(status) });
++  const controller = createPageTranslation({ store, startWorker, isBusy: () => state.busy, isVisible: () => state.visible, onStatus: (status: any) => statuses.push(status), log: (event: string, data?: any) => logs.push([event, data]), now: () => state.now });
+   const requests = () => workers.flatMap(worker => worker.sent.filter((message: any) => message.pages));
+-  return { controller, workers, statuses, state, requests, worker: () => workers[workers.length - 1] };
++  return { controller, workers, statuses, logs, state, requests, worker: () => workers[workers.length - 1] };
+ }
+ 
+ async function ready(h: ReturnType<typeof harness>) { await settle(); await h.worker().reply({ ready: true }); }
+@@ -257,3 +258,52 @@ test('turning background translation off lets the running batch end and starts n
+   await h.worker().reply({ id: h.requests()[0].id, ok: true });
+   assert.equal(h.requests().length, 1);
+ });
++
++test('nothing starts a worker after dispose', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  await h.controller.dispose();
++  const count = h.workers.length;
++  h.controller.kick(); h.controller.setPage(A, 5, { auto: true }); h.controller.retry(A, 5);
++  await settle();
++  assert.equal(h.workers.length, count);
++});
++
++test('pages that failed in an earlier session are tried again', async () => {
++  const store = memoryStore();
++  await store.recordFailure(A, [0, 1, 2]);
++  const h = harness({ store });
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  assert.deepEqual(h.requests()[0].pages, [0, 1, 2]);
++});
++
++test('a page whose translated file is gone is translated again instead of staying empty', async () => {
++  const store = memoryStore({ [A]: [0, 1, 2] });
++  store.readPage = async () => null;
++  const h = harness({ store });
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: false });
++  assert.equal(await h.controller.read(A, 0), null);
++  await ready(h);
++  assert.ok(!last(h.statuses).done.includes(0));
++  assert.deepEqual(h.requests()[0].pages, [0]);
++});
++
++test('startup.log tells why no batch starts and when the worker became ready', async () => {
++  const h = harness({ busy: true });
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  h.controller.kick();
++  assert.deepEqual(h.logs.filter(([e]) => e === 'page-translation-waiting').map(([, d]) => d.reason), ['busy'], 'logged once per reason');
++  h.state.busy = false; h.state.visible = false; h.controller.kick();
++  assert.equal(last(h.logs.filter(([e]) => e === 'page-translation-waiting'))[1].reason, 'hidden');
++  h.state.visible = true; h.controller.kick();
++  assert.ok(h.logs.some(([e]) => e === 'page-translation-worker-start'));
++  h.state.now = 4500;
++  await ready(h);
++  assert.deepEqual(h.logs.find(([e]) => e === 'page-translation-worker-ready')[1], { ms: 3500 });
++});
+-- 
+2.56.0.windows.4
+

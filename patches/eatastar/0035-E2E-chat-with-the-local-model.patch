@@ -1,0 +1,38 @@
+From 537a85e05e24ecd898edd093e51d595538106e42 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 15:29:09 +0800
+Subject: [PATCH] E2E: chat with the local model
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/e2e/chat.spec.ts | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+ create mode 100644 outputs/client/e2e/chat.spec.ts
+
+diff --git a/outputs/client/e2e/chat.spec.ts b/outputs/client/e2e/chat.spec.ts
+new file mode 100644
+index 0000000..c803d97
+--- /dev/null
++++ b/outputs/client/e2e/chat.spec.ts
+@@ -0,0 +1,18 @@
++import { test, expect } from '@playwright/test';
++import { close, launch, newProfile } from './app';
++
++test('the local model answers a chat question', async () => {
++  const reader = await launch(newProfile());
++  try {
++    const { page } = reader;
++    await page.getByRole('button', { name: '選單' }).click();
++    await page.locator('.home-menu-panel button', { hasText: '開啟新對話' }).click();
++    await page.getByLabel('輸入主對話問題').fill('用一句話說明什麼是注意力機制。');
++    await page.getByRole('button', { name: '發送問題' }).click();
++    const answer = page.locator('.assistant-message').last();
++    await expect(answer.locator('.answer-actions')).toBeVisible({ timeout: 240_000 });
++    await expect(answer.locator('.streaming-label')).toHaveCount(0, { timeout: 240_000 });
++    await expect(answer.locator('.answer-error')).toHaveCount(0);
++    expect((await answer.innerText()).length).toBeGreaterThan(20);
++  } finally { await close(reader); }
++});
+-- 
+2.56.0.windows.4
+

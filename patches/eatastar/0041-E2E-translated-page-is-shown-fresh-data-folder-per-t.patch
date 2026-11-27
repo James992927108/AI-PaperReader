@@ -1,0 +1,79 @@
+From 2cd1e0838c52cacf075e487d22c4313bae8038e9 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 16:05:17 +0800
+Subject: [PATCH] E2E: translated page is shown; fresh data folder per test for
+ portable copies
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/e2e/app.ts                   |  8 +++++++-
+ outputs/client/e2e/page-translation.spec.ts | 21 +++++++++++++++++++++
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/outputs/client/e2e/app.ts b/outputs/client/e2e/app.ts
+index 25cac6e..3d9b487 100644
+--- a/outputs/client/e2e/app.ts
++++ b/outputs/client/e2e/app.ts
+@@ -1,6 +1,6 @@
+ import { _electron as electron, type ElectronApplication, type Page } from '@playwright/test';
+ import { execFileSync } from 'node:child_process';
+-import { existsSync, mkdirSync, mkdtempSync } from 'node:fs';
++import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+ import { dirname, join, resolve } from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ 
+@@ -12,6 +12,12 @@ const executable = process.env.EATASTAR_EXE || join(root, 'apps', 'eatastar', 'A
+ const work = join(client, '..', '..', 'work', 'e2e');
+ 
+ export function newProfile(): string {
++  if (process.env.PAPERREADER_PORTABLE) {
++    // A packaged copy always uses its own data folder: start each test from an empty one.
++    const data = join(root, 'data', 'MarginChat');
++    rmSync(data, { recursive: true, force: true });
++    return data;
++  }
+   mkdirSync(work, { recursive: true });
+   return mkdtempSync(join(work, 'profile-'));
+ }
+diff --git a/outputs/client/e2e/page-translation.spec.ts b/outputs/client/e2e/page-translation.spec.ts
+index bcd6fb5..f6d27fa 100644
+--- a/outputs/client/e2e/page-translation.spec.ts
++++ b/outputs/client/e2e/page-translation.spec.ts
+@@ -6,6 +6,8 @@ test.describe.configure({ mode: 'serial' });
+ let reader: Reader;
+ test.beforeAll(async () => {
+   reader = await launch(newProfile());
++  // A reused data folder (portable runs) may remember background translation as off.
++  await reader.page.evaluate(() => localStorage.setItem('page-translation-background', 'true'));
+   await openPdf(reader.page, fixturePdf());
+ });
+ test.afterAll(async () => { if (reader) await close(reader); });
+@@ -14,6 +16,25 @@ test('opening a PDF starts background translation of the first pages', async ()
+   await expect.poll(async () => (await lastStatus(reader.page))?.running ?? [], { timeout: 180_000 }).toEqual([0, 1, 2]);
+ });
+ 
++test('the first batch finishes and its translated page is shown', async () => {
++  const { page } = reader;
++  await expect.poll(async () => (await lastStatus(page))?.done ?? [], { timeout: 600_000 }).toContain(0);
++  await goToPage(page, 1);
++  await toggle(page, '譯文');
++  const slot = page.locator('[data-testid="translated-slot"][data-state="done"]').first();
++  await expect(slot.locator('canvas')).toBeVisible({ timeout: 30_000 });
++  // Text pixels differ clearly from the paper colour (the reader palette recolours both).
++  const inked = () => slot.locator('canvas').evaluate((canvas: HTMLCanvasElement) => {
++    const { data } = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
++    const [r, g, b] = [data[0], data[1], data[2]];
++    let ink = 0;
++    for (let i = 0; i < data.length; i += 4) if (Math.abs(data[i] - r) + Math.abs(data[i + 1] - g) + Math.abs(data[i + 2] - b) > 150) ink++;
++    return ink;
++  });
++  await expect.poll(inked, { timeout: 30_000 }).toBeGreaterThan(500);
++  await toggle(page, '原文');
++});
++
+ test('switching original and translation keeps the page in continuous view', async () => {
+   const { page } = reader;
+   await expect(page.locator('[data-testid="document-reader"]')).toHaveAttribute('data-reader-layout', 'continuous');
+-- 
+2.56.0.windows.4
+

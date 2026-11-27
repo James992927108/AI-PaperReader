@@ -1,0 +1,60 @@
+From 443abd864c9224fe334ecc56116ee5c3f1eb6f65 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 15:28:16 +0800
+Subject: [PATCH] E2E: fixed window size, page-in-view check, open settings
+ from the menu
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/e2e/app.ts            | 8 ++++++++
+ outputs/client/e2e/chat-font.spec.ts | 6 +++---
+ 2 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/outputs/client/e2e/app.ts b/outputs/client/e2e/app.ts
+index d9caf9f..05ed160 100644
+--- a/outputs/client/e2e/app.ts
++++ b/outputs/client/e2e/app.ts
+@@ -79,6 +79,14 @@ export async function toggle(page: Page, side: '原文' | '譯文') {
+   await page.locator('[data-testid="page-translation-switch"] button', { hasText: side }).click();
+ }
+ 
++/** Opens app settings; when the reader fills the window they are in the 選單 menu. */
++export async function openAppSettings(page: Page) {
++  const settings = page.locator('.app-settings-trigger');
++  if (await settings.isVisible()) return settings.click();
++  await page.getByRole('button', { name: '選單' }).click();
++  await page.locator('.home-menu-panel button', { hasText: /^設定$/ }).click();
++}
++
+ /** Closes through the window so the app runs its normal save-and-quit path. */
+ export async function close({ app }: Reader) {
+   await app.evaluate(({ BrowserWindow }) => { for (const w of BrowserWindow.getAllWindows()) w.close(); }).catch(() => {});
+diff --git a/outputs/client/e2e/chat-font.spec.ts b/outputs/client/e2e/chat-font.spec.ts
+index ee55661..e1f22dd 100644
+--- a/outputs/client/e2e/chat-font.spec.ts
++++ b/outputs/client/e2e/chat-font.spec.ts
+@@ -1,10 +1,10 @@
+ import { test, expect } from '@playwright/test';
+-import { close, launch, newProfile } from './app';
++import { close, launch, newProfile, openAppSettings } from './app';
+ 
+ test('the chat text size is remembered after a restart', async () => {
+   const profile = newProfile();
+   const first = await launch(profile);
+-  await first.page.locator('.app-settings-trigger').click();
++  await openAppSettings(first.page);
+   await first.page.getByRole('button', { name: '放大對話字體' }).click();
+   await first.page.getByRole('button', { name: '放大對話字體' }).click();
+   await expect(first.page.locator('.chat-font-setting output')).toHaveText('125%');
+@@ -14,7 +14,7 @@ test('the chat text size is remembered after a restart', async () => {
+   try {
+     const scale = await second.page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--chat-font-scale').trim());
+     expect(scale).toBe('1.25');
+-    await second.page.locator('.app-settings-trigger').click();
++    await openAppSettings(second.page);
+     await expect(second.page.locator('.chat-font-setting output')).toHaveText('125%');
+   } finally { await close(second); }
+ });
+-- 
+2.56.0.windows.4
+

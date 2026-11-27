@@ -1,0 +1,166 @@
+From 1893f4ec2cd472eb694d04779d78ad45db97395c Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 15:43:30 +0800
+Subject: [PATCH] Desktop: default local connections follow
+ config/ollama.json's host
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/main.cjs              | 12 ++++++++++--
+ outputs/client/desktop/profile-store.cjs     |  8 +++++++-
+ outputs/client/tests/desktop-startup.test.ts | 15 ++++++++++++---
+ outputs/client/tests/profile-store.test.ts   | 11 +++++++++--
+ 4 files changed, 38 insertions(+), 8 deletions(-)
+
+diff --git a/outputs/client/desktop/main.cjs b/outputs/client/desktop/main.cjs
+index d6d3604..2bc8ce6 100644
+--- a/outputs/client/desktop/main.cjs
++++ b/outputs/client/desktop/main.cjs
+@@ -143,6 +143,14 @@ async function failStartup(error) {
+   app.exit(1);
+ }
+ 
++/** Default connections follow this copy's Ollama address, so a portable copy on its own port works. */
++function localProfileDefaults(localOllamaProfiles) {
++  try {
++    const path = typeof process.execPath === 'string' ? findConfig(dirname(process.execPath)) : null;
++    return path ? { defaults: localOllamaProfiles(loadConfig(path).host) } : {};
++  } catch { return {}; }
++}
++
+ function createLocalPageTranslation() {
+   try {
+     const startDir = dirname(process.execPath);
+@@ -192,7 +200,7 @@ if (!ownsLock) {
+     if (process.platform === 'win32') app.setAppUserModelId('com.marginchat.desktop');
+     app.dock?.setIcon(join(__dirname, 'icon.png'));
+     const { createAppServer } = require('./server.cjs');
+-    const { createProfileStore } = require('./profile-store.cjs');
++    const { createProfileStore, localOllamaProfiles } = require('./profile-store.cjs');
+     desktopSession = session.defaultSession;
+     const requestLog = createRequestLog(profile);
+     const token = randomBytes(32).toString('hex');
+@@ -202,7 +210,7 @@ if (!ownsLock) {
+       distDir: join(__dirname, 'dist'), accessToken: token, allowDevOrigins: false, timeoutMs: 300000,
+       fetch: createModelFetch(desktopSession), transport: 'system-proxy', onRequestLog: record => requestLog.write(record),
+       onModelActivity: count => { activeModelRequests = count; if (count === 0) pageTranslation?.kick(); },
+-      profileStore: createProfileStore({ filePath: join(profile, 'model-profiles.json'), safeStorage }),
++      profileStore: createProfileStore({ filePath: join(profile, 'model-profiles.json'), safeStorage, ...localProfileDefaults(localOllamaProfiles) }),
+     });
+     server.listen(smoke ? interactiveSmoke ? 4338 : 0 : 4327, '127.0.0.1');
+     await withStartupTimeout(once(server, 'listening'));
+diff --git a/outputs/client/desktop/profile-store.cjs b/outputs/client/desktop/profile-store.cjs
+index 1dddfb1..cc0f8e6 100644
+--- a/outputs/client/desktop/profile-store.cjs
++++ b/outputs/client/desktop/profile-store.cjs
+@@ -18,6 +18,12 @@ const DEFAULT_LOCAL_PROFILES = {
+   ],
+ };
+ 
++/** Default local connections pointed at `host` (the Ollama address in config/ollama.json). */
++function localOllamaProfiles(host) {
++  const baseURL = String(host).replace(/\/+$/, '') + '/v1';
++  return { ...DEFAULT_LOCAL_PROFILES, profiles: DEFAULT_LOCAL_PROFILES.profiles.map(profile => ({ ...profile, baseURL })) };
++}
++
+ /** The desktop supplies safeStorage after app-ready; the browser saves metadata. */
+ function createProfileStore({ filePath, safeStorage, defaults = DEFAULT_LOCAL_PROFILES }) {
+   let encrypted = false;
+@@ -80,4 +86,4 @@ function createProfileStore({ filePath, safeStorage, defaults = DEFAULT_LOCAL_PR
+   };
+ }
+ 
+-module.exports = { createProfileStore, DEFAULT_LOCAL_PROFILES };
++module.exports = { localOllamaProfiles, createProfileStore, DEFAULT_LOCAL_PROFILES };
+diff --git a/outputs/client/tests/desktop-startup.test.ts b/outputs/client/tests/desktop-startup.test.ts
+index 9f2d4d2..3b673d3 100644
+--- a/outputs/client/tests/desktop-startup.test.ts
++++ b/outputs/client/tests/desktop-startup.test.ts
+@@ -60,7 +60,7 @@ function startupHarness(options: { writeFails?: boolean; existingSize?: number }
+ }
+ 
+ type CodeCacheState = { build?: string; clearCalls: number; fail?: boolean };
+-type HarnessOptions = { portableDataDir?: string; env?: Record<string, string>; smoke?: boolean; ownsLock?: boolean; listenAutomatically?: boolean; codeCache?: CodeCacheState };
++type HarnessOptions = { ollamaHost?: string; portableDataDir?: string; env?: Record<string, string>; smoke?: boolean; ownsLock?: boolean; listenAutomatically?: boolean; codeCache?: CodeCacheState };
+ 
+ function mainHarness(options: HarnessOptions = {}) {
+   const startup = startupHarness();
+@@ -75,6 +75,7 @@ function mainHarness(options: HarnessOptions = {}) {
+   const paths = new Map<string, string>();
+   const codeCache: CodeCacheState = options.codeCache ?? { clearCalls: 0 };
+   let serverOptions: any;
++  let profileOptions: any;
+   const fakeProcess = Object.assign(new EventEmitter(), {
+     argv: options.smoke ? ['MarginChat.exe', '--smoke-test'] : ['MarginChat.exe'],
+     env: { ...(options.smoke ? { MARGIN_TEST_USER_DATA: 'C:/virtual/smoke', MARGIN_SMOKE_REPORT: 'C:/virtual/report.json' } : {}), ...options.env },
+@@ -152,10 +153,10 @@ function mainHarness(options: HarnessOptions = {}) {
+       if (id === 'electron') return electron;
+       if (id === './server.cjs') return { createAppServer(value: unknown) { serverOptions = value; return server; } };
+       if (id === './startup.cjs') return startup.helpers;
+-      if (id === './profile-store.cjs') return { createProfileStore: () => ({ persistence: 'configuration', load: () => null, save() {} }) };
++      if (id === './profile-store.cjs') return { localOllamaProfiles: (host: string) => ({ host }), createProfileStore: (value: any) => { profileOptions = value; return { persistence: 'configuration', load: () => null, save() {} }; } };
+       if (id === './model-network.cjs') return require('../desktop/model-network.cjs');
+       if (id === './request-log.cjs') return { createRequestLog: () => ({ write() {} }) };
+-      if (id === './local-ollama.cjs') return { startLocalOllama: async () => ({ started: false, stop() {} }), findPortableDataDir: () => options.portableDataDir ?? null };
++      if (id === './local-ollama.cjs') return { startLocalOllama: async () => ({ started: false, stop() {} }), findPortableDataDir: () => options.portableDataDir ?? null, findConfig: () => options.ollamaHost ? 'C:/pack/config/ollama.json' : null, loadConfig: () => ({ host: options.ollamaHost }) };
+       if (id === './page-translation.cjs') return { loadPdf2zhConfig: () => null, createPageTranslation() { throw new Error('not configured'); }, createWorkerProcess() { throw new Error('not configured'); } };
+       if (id === './page-translation-store.cjs') return { createPageTranslationStore() { throw new Error('not configured'); } };
+       if (id === './backup-store.cjs') return { createBackupStore: () => ({ list: async () => [], read: async () => '', write: async () => ({}) }) };
+@@ -190,6 +191,7 @@ function mainHarness(options: HarnessOptions = {}) {
+     ...startup, ready, page, trace, windows, dialogs, reports, exitCodes, switches,
+     app, server, process: fakeProcess, paths,
+     get serverOptions() { return serverOptions; },
++    get profileOptions() { return profileOptions; },
+     logEntries() {
+       return [...startup.files.values()].flatMap(value => value.trim().split('\n').map(line => JSON.parse(line)));
+     },
+@@ -412,6 +414,13 @@ test('startup deadlines preserve results and rejection errors while always clear
+   assert.equal(startup.cleared.length, 3);
+ });
+ 
++test('default local connections use the Ollama address from config/ollama.json', async () => {
++  const app = mainHarness({ ollamaHost: 'http://127.0.0.1:11435' });
++  app.ready.resolve(); await app.settle();
++  assert.deepEqual(app.profileOptions.defaults, { host: 'http://127.0.0.1:11435' });
++  app.page.resolve(); await app.settle();
++});
++
+ test('a portable copy stores its profile in its own data folder, wherever the exe is started from', () => {
+   assert.equal(mainHarness({ portableDataDir: 'C:/pack/data' }).paths.get('userData'), join('C:/pack/data', 'MarginChat'));
+   assert.equal(mainHarness({ portableDataDir: 'C:/pack/data', env: { MARGIN_USER_DATA: 'C:/virtual/e2e' } }).paths.get('userData'), require('node:path').resolve('C:/virtual/e2e'));
+diff --git a/outputs/client/tests/profile-store.test.ts b/outputs/client/tests/profile-store.test.ts
+index d72f7e0..aa3572e 100644
+--- a/outputs/client/tests/profile-store.test.ts
++++ b/outputs/client/tests/profile-store.test.ts
+@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
+ import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
+ 
+ const require = createRequire(import.meta.url);
+-const { createProfileStore } = require('../desktop/profile-store.cjs');
++const { createProfileStore, localOllamaProfiles } = require('../desktop/profile-store.cjs');
+ const key = randomBytes(32);
+ const crypto = {
+   isEncryptionAvailable: () => true,
+@@ -37,7 +37,7 @@ test('desktop profiles survive reopening while their keys exist only as encrypte
+   try {
+     const store = createProfileStore({ filePath: file.filePath, safeStorage: crypto, defaults: null });
+     assert.equal(store.load(), null);
+-    // Local patch: without an explicit opt-out a fresh profile starts with the local Ollama connections.
++    // Without an explicit opt-out a fresh profile starts with the local Ollama connections.
+     const seeded = createProfileStore({ filePath: file.filePath, safeStorage: crypto }).load();
+     assert.equal(seeded.activeProfileId, 'local-ollama-fast');
+     assert.deepEqual(seeded.profiles.map((profile: { model: string }) => profile.model), ['qwen3.5-9b-nothink', 'qwen3.5:9b']);
+@@ -95,3 +95,10 @@ test('explicit key removal removes the encrypted blob and no unknown fields are
+     assert.equal(store.load().profiles[0].apiKey, '');
+   } finally { file.close(); }
+ });
++
++test('the default local connections follow the Ollama address of this copy', () => {
++  const profiles = localOllamaProfiles('http://127.0.0.1:11435');
++  assert.ok(profiles.profiles.length >= 2);
++  for (const profile of profiles.profiles) assert.equal(profile.baseURL, 'http://127.0.0.1:11435/v1');
++  assert.equal(localOllamaProfiles('http://127.0.0.1:11434/').profiles[0].baseURL, 'http://127.0.0.1:11434/v1');
++});
+-- 
+2.56.0.windows.4
+

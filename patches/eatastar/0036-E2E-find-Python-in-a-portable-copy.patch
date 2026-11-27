@@ -1,0 +1,26 @@
+From a47acef5b176fe8c8a93ef416dc6ac5caf9e51da Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 15:30:38 +0800
+Subject: [PATCH] E2E: find Python in a portable copy
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/e2e/app.ts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/outputs/client/e2e/app.ts b/outputs/client/e2e/app.ts
+index 05ed160..5de7754 100644
+--- a/outputs/client/e2e/app.ts
++++ b/outputs/client/e2e/app.ts
+@@ -21,7 +21,7 @@ export function fixturePdf(): string {
+   const file = join(work, 'fixture-12-pages.pdf');
+   if (existsSync(file)) return file;
+   mkdirSync(work, { recursive: true });
+-  const python = join(root, 'apps', 'pdf2zh', 'Scripts', 'python.exe');
++  const python = [join(root, 'apps', 'pdf2zh', 'Scripts', 'python.exe'), join(root, 'apps', 'python', 'python.exe')].find(existsSync)!;
+   const script = `
+ import sys, pymupdf
+ doc = pymupdf.open()
+-- 
+2.56.0.windows.4
+

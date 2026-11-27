@@ -1,0 +1,30 @@
+From 927513b4784a6acc54dadcf272634b3c2d790944 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 15:52:08 +0800
+Subject: [PATCH] E2E: portable mode for testing a packaged copy
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/e2e/app.ts | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/outputs/client/e2e/app.ts b/outputs/client/e2e/app.ts
+index 5de7754..25cac6e 100644
+--- a/outputs/client/e2e/app.ts
++++ b/outputs/client/e2e/app.ts
+@@ -42,7 +42,11 @@ export interface Reader { app: ElectronApplication; page: Page }
+ 
+ export async function launch(profile: string): Promise<Reader> {
+   if (!existsSync(executable)) throw new Error(`Build the app first: ${executable}`);
+-  const app = await electron.launch({ executablePath: executable, env: { ...process.env, MARGIN_USER_DATA: profile } as Record<string, string> });
++  // PAPERREADER_PORTABLE=1 tests a packaged copy as a colleague runs it: no profile override,
++  // so the app has to find its own data folder (config/portable.json).
++  const env = process.env.PAPERREADER_PORTABLE ? { ...process.env } : { ...process.env, MARGIN_USER_DATA: profile };
++  delete (env as any)[process.env.PAPERREADER_PORTABLE ? 'MARGIN_USER_DATA' : ''];
++  const app = await electron.launch({ executablePath: executable, env: env as Record<string, string> });
+   const page = await app.firstWindow();
+   // A fixed desktop size keeps the sidebar and toolbar layout the same on every machine.
+   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.setSize(1440, 960));
+-- 
+2.56.0.windows.4
+

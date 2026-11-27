@@ -1,0 +1,235 @@
+From b7c88b74a05e6cebccc6f873ffcb1760ed770edb Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 15:25:09 +0800
+Subject: [PATCH] Playwright E2E specs and config
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .gitignore                                  |  2 +
+ outputs/client/e2e/app.ts                   | 86 +++++++++++++++++++++
+ outputs/client/e2e/chat-font.spec.ts        | 20 +++++
+ outputs/client/e2e/page-translation.spec.ts | 60 ++++++++++++++
+ outputs/client/playwright.config.ts         | 11 +++
+ 5 files changed, 179 insertions(+)
+ create mode 100644 outputs/client/e2e/app.ts
+ create mode 100644 outputs/client/e2e/chat-font.spec.ts
+ create mode 100644 outputs/client/e2e/page-translation.spec.ts
+ create mode 100644 outputs/client/playwright.config.ts
+
+diff --git a/.gitignore b/.gitignore
+index 621fccc..3db2ab2 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -44,6 +44,8 @@
+ !/outputs/client/index.html
+ !/outputs/client/tsconfig.json
+ !/outputs/client/vite.config.ts
++!/outputs/client/playwright.config.ts
++!/outputs/client/e2e/
+ !/outputs/client/启动客户端.cmd
+ !/outputs/client/停止客户端.cmd
+ !/outputs/client/src/
+diff --git a/outputs/client/e2e/app.ts b/outputs/client/e2e/app.ts
+new file mode 100644
+index 0000000..d9caf9f
+--- /dev/null
++++ b/outputs/client/e2e/app.ts
+@@ -0,0 +1,86 @@
++import { _electron as electron, type ElectronApplication, type Page } from '@playwright/test';
++import { execFileSync } from 'node:child_process';
++import { existsSync, mkdirSync, mkdtempSync } from 'node:fs';
++import { dirname, join, resolve } from 'node:path';
++import { fileURLToPath } from 'node:url';
++
++// Runs the deployed desktop build of the parent project (AI-PaperReader) against a throwaway
++// profile, so the user's library is never touched. Needs the bundled Ollama model and pdf2zh.
++const client = resolve(dirname(fileURLToPath(import.meta.url)), '..');
++export const root = process.env.PAPERREADER_ROOT || resolve(client, '../../../..');
++const executable = process.env.EATASTAR_EXE || join(root, 'apps', 'eatastar', 'AI-Embedded-Paper-PDF-Reader.exe');
++const work = join(client, '..', '..', 'work', 'e2e');
++
++export function newProfile(): string {
++  mkdirSync(work, { recursive: true });
++  return mkdtempSync(join(work, 'profile-'));
++}
++
++/** A 12-page English PDF, generated once with the pdf2zh venv (PyMuPDF). */
++export function fixturePdf(): string {
++  const file = join(work, 'fixture-12-pages.pdf');
++  if (existsSync(file)) return file;
++  mkdirSync(work, { recursive: true });
++  const python = join(root, 'apps', 'pdf2zh', 'Scripts', 'python.exe');
++  const script = `
++import sys, pymupdf
++doc = pymupdf.open()
++for n in range(12):
++    page = doc.new_page()
++    page.insert_text((72, 80), f"Section {n + 1}: Attention and memory", fontsize=16)
++    body = ("Readers remember more when they explain each idea in their own words. "
++            "This page describes how a reading assistant can translate the text ahead of the reader, "
++            "so that the next pages are ready before they are needed. ") * 4
++    page.insert_textbox(pymupdf.Rect(72, 110, 540, 700), body, fontsize=11)
++doc.save(sys.argv[1])
++`;
++  execFileSync(python, ['-c', script, file]);
++  return file;
++}
++
++export interface Reader { app: ElectronApplication; page: Page }
++
++export async function launch(profile: string): Promise<Reader> {
++  if (!existsSync(executable)) throw new Error(`Build the app first: ${executable}`);
++  const app = await electron.launch({ executablePath: executable, env: { ...process.env, MARGIN_USER_DATA: profile } as Record<string, string> });
++  const page = await app.firstWindow();
++  // A fixed desktop size keeps the sidebar and toolbar layout the same on every machine.
++  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.setSize(1440, 960));
++  await page.waitForSelector('input[aria-label="選擇 PDF 或電子書"]', { state: 'attached', timeout: 60_000 });
++  await page.evaluate(() => {
++    const w = window as any;
++    w.__pt = [];
++    w.learnSomething.pageTranslation.onStatus((status: unknown) => w.__pt.push({ ...(status as object), at: Date.now() }));
++  });
++  return { app, page };
++}
++
++export async function openPdf(page: Page, file: string) {
++  await page.setInputFiles('input[aria-label="選擇 PDF 或電子書"]', file);
++  await page.waitForSelector('[data-testid="page-translation-switch"]', { timeout: 90_000 });
++}
++
++export const lastStatus = (page: Page) => page.evaluate(() => (window as any).__pt.at(-1) ?? null);
++export const pageNumber = (page: Page) => page.inputValue('input[aria-label="文檔頁碼"]');
++
++export async function goToPage(page: Page, n: number) {
++  await page.fill('input[aria-label="文檔頁碼"]', String(n));
++  await page.press('input[aria-label="文檔頁碼"]', 'Enter');
++}
++
++/** Index of the page body that covers most of the viewport. */
++export const pageInView = (page: Page) => page.evaluate(() => {
++  const view = document.querySelector('.document-reader-viewport')!.getBoundingClientRect();
++  const seen = [...document.querySelectorAll('.reader-page-body')].map(body => { const r = body.getBoundingClientRect(); return Math.max(0, Math.min(r.bottom, view.bottom) - Math.max(r.top, view.top)); });
++  return seen.indexOf(Math.max(...seen));
++});
++
++export async function toggle(page: Page, side: '原文' | '譯文') {
++  await page.locator('[data-testid="page-translation-switch"] button', { hasText: side }).click();
++}
++
++/** Closes through the window so the app runs its normal save-and-quit path. */
++export async function close({ app }: Reader) {
++  await app.evaluate(({ BrowserWindow }) => { for (const w of BrowserWindow.getAllWindows()) w.close(); }).catch(() => {});
++  await app.waitForEvent('close', { timeout: 30_000 }).catch(() => app.close());
++}
+diff --git a/outputs/client/e2e/chat-font.spec.ts b/outputs/client/e2e/chat-font.spec.ts
+new file mode 100644
+index 0000000..ee55661
+--- /dev/null
++++ b/outputs/client/e2e/chat-font.spec.ts
+@@ -0,0 +1,20 @@
++import { test, expect } from '@playwright/test';
++import { close, launch, newProfile } from './app';
++
++test('the chat text size is remembered after a restart', async () => {
++  const profile = newProfile();
++  const first = await launch(profile);
++  await first.page.locator('.app-settings-trigger').click();
++  await first.page.getByRole('button', { name: '放大對話字體' }).click();
++  await first.page.getByRole('button', { name: '放大對話字體' }).click();
++  await expect(first.page.locator('.chat-font-setting output')).toHaveText('125%');
++  await close(first);
++
++  const second = await launch(profile);
++  try {
++    const scale = await second.page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--chat-font-scale').trim());
++    expect(scale).toBe('1.25');
++    await second.page.locator('.app-settings-trigger').click();
++    await expect(second.page.locator('.chat-font-setting output')).toHaveText('125%');
++  } finally { await close(second); }
++});
+diff --git a/outputs/client/e2e/page-translation.spec.ts b/outputs/client/e2e/page-translation.spec.ts
+new file mode 100644
+index 0000000..bcd6fb5
+--- /dev/null
++++ b/outputs/client/e2e/page-translation.spec.ts
+@@ -0,0 +1,60 @@
++import { test, expect } from '@playwright/test';
++import { close, fixturePdf, goToPage, lastStatus, launch, newProfile, openPdf, pageInView, pageNumber, toggle, type Reader } from './app';
++
++test.describe.configure({ mode: 'serial' });
++
++let reader: Reader;
++test.beforeAll(async () => {
++  reader = await launch(newProfile());
++  await openPdf(reader.page, fixturePdf());
++});
++test.afterAll(async () => { if (reader) await close(reader); });
++
++test('opening a PDF starts background translation of the first pages', async () => {
++  await expect.poll(async () => (await lastStatus(reader.page))?.running ?? [], { timeout: 180_000 }).toEqual([0, 1, 2]);
++});
++
++test('switching original and translation keeps the page in continuous view', async () => {
++  const { page } = reader;
++  await expect(page.locator('[data-testid="document-reader"]')).toHaveAttribute('data-reader-layout', 'continuous');
++  await goToPage(page, 4);
++  await expect.poll(() => pageNumber(page)).toBe('4');
++  await toggle(page, '譯文');
++  await expect(page.locator('[data-testid="translated-slot"]').first()).toBeVisible();
++  expect(await pageNumber(page)).toBe('4');
++  await toggle(page, '原文');
++  await expect.poll(() => pageNumber(page)).toBe('4');
++  expect(await pageInView(page)).toBe(3);
++});
++
++test('the translated view scrolls continuously and the page number follows', async () => {
++  const { page } = reader;
++  await toggle(page, '譯文');
++  const before = Number(await pageNumber(page));
++  await page.locator('.document-reader-viewport').evaluate(element => element.scrollBy(0, element.clientHeight * 2.5));
++  await expect.poll(async () => Number(await pageNumber(page))).toBeGreaterThan(before);
++  expect(await page.locator('[data-testid="translated-slot"]').count()).toBeGreaterThan(1);
++});
++
++test('figures cannot be selected in the translated view', async () => {
++  const { page } = reader;
++  await expect(page.locator('.reader-figure-button')).toHaveCount(0);
++  await page.locator('.document-reader-viewport').click({ position: { x: 5, y: 5 } });
++  await page.keyboard.press('Control+Alt+A');
++  await toggle(page, '原文');
++  await expect(page.locator('.reader-figure-button')).toHaveAttribute('aria-pressed', 'false');
++});
++
++test('turning background translation off starts no new batch', async () => {
++  const { page } = reader;
++  await goToPage(page, 7);
++  await expect.poll(async () => (await lastStatus(page))?.running.length ?? 0, { timeout: 180_000 }).toBeGreaterThan(0);
++  await page.getByRole('button', { name: '閱讀設定' }).click();
++  await page.locator('.page-translation-background input').uncheck();
++  await page.keyboard.press('Escape');
++  await expect.poll(async () => (await lastStatus(page))?.running.length ?? -1, { timeout: 300_000 }).toBe(0);
++  const quietSince = Date.now();
++  await page.waitForTimeout(20_000);
++  const started = await page.evaluate(since => (window as any).__pt.filter((s: any) => s.at > since && s.running.length).length, quietSince);
++  expect(started).toBe(0);
++});
+diff --git a/outputs/client/playwright.config.ts b/outputs/client/playwright.config.ts
+new file mode 100644
+index 0000000..027197a
+--- /dev/null
++++ b/outputs/client/playwright.config.ts
+@@ -0,0 +1,11 @@
++import { defineConfig } from '@playwright/test';
++
++// End-to-end tests drive the deployed desktop app (one Electron instance at a time) with
++// the real local model, so they are slow and run serially.
++export default defineConfig({
++  testDir: 'e2e',
++  workers: 1,
++  timeout: 15 * 60_000,
++  expect: { timeout: 15_000 },
++  reporter: [['list']],
++});
+-- 
+2.56.0.windows.4
+

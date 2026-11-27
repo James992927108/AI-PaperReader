@@ -1,0 +1,133 @@
+From 102dadbc16bc6332aa1071d6b9c86ead68d43309 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 15:19:29 +0800
+Subject: [PATCH] Translated pages use the reader canvas pixel budget
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../client/src/components/DocumentReader.tsx  |  2 +-
+ .../client/src/components/TranslatedPage.tsx  | 20 +++++++++----------
+ outputs/client/src/domain/page-translation.ts |  7 +++++++
+ .../tests/page-translation-reader.test.ts     | 11 ++++++++++
+ 4 files changed, 29 insertions(+), 11 deletions(-)
+
+diff --git a/outputs/client/src/components/DocumentReader.tsx b/outputs/client/src/components/DocumentReader.tsx
+index 04a03a6..9e776d4 100644
+--- a/outputs/client/src/components/DocumentReader.tsx
++++ b/outputs/client/src/components/DocumentReader.tsx
+@@ -405,7 +405,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+   const renderPage = (index: number) => <PdfAnnotatedPage {...annotationProps} figureSelecting={figureSelecting} onSelectFigure={onFigureAsk ? rect => selectFigure(index, rect) : undefined} readerStyle={palette} annotations={annotationsByPage.get(index) || []} messageId={source.pages[index].messageId} version={version(index)} pdf={pdf!} pageNumber={source.pages[index].pageNumber} availableWidth={availableWidth} zoom={zoom} appearance={appearance} compareOriginal={compareOriginal} onPageReady={() => ready(index)} queue={queue} scrollViewport={viewportRef} retainRaster={!continuous || nearPages.has(index) || forcedPage === index} maxPixels={pdfBasePixelLimit(nearPages.size + Number(forcedPage !== null && !nearPages.has(forcedPage)), continuous)} search={search?.pageIndex === index ? search : null} onSearchLocated={locateSearch} onPdfLink={link => void followPdfLink(link)} />;
+   const showTranslated = Boolean(translated && ptHash && pageTranslation);
+   const renderSlot = (index: number, size: { width: number; height?: number }) => showTranslated
+-    ? <TranslatedSlotPage hash={ptHash!} page={index} state={pageStatus(ptStatus, index)} width={size.width} height={size.height} read={readTranslated} appearance={appearance} compareOriginal={compareOriginal} />
++    ? <TranslatedSlotPage hash={ptHash!} page={index} state={pageStatus(ptStatus, index)} width={size.width} height={size.height} read={readTranslated} appearance={appearance} compareOriginal={compareOriginal} maxPixels={pdfBasePixelLimit(nearPages.size + Number(forcedPage !== null && !nearPages.has(forcedPage)), continuous)} />
+     : renderPage(index);
+   const commitPage = () => {
+     if (!/^\d+$/u.test(pageInput)) { setPageInput(String(position.current.pageIndex + 1)); return; }
+diff --git a/outputs/client/src/components/TranslatedPage.tsx b/outputs/client/src/components/TranslatedPage.tsx
+index 9f2f837..ff5cfaa 100644
+--- a/outputs/client/src/components/TranslatedPage.tsx
++++ b/outputs/client/src/components/TranslatedPage.tsx
+@@ -2,12 +2,11 @@ import { useEffect, useRef, useState } from 'react';
+ import type { PDFDocumentProxy } from 'pdfjs-dist';
+ import { loadPdfDocument } from '../adapters/documents';
+ import { t } from '../i18n/locale';
+-import type { PageState } from '../domain/page-translation';
++import { translatedRenderScale, type PageState } from '../domain/page-translation';
+ import type { ReaderAppearance } from '../domain/reader';
+ import { paintPdfFrame } from '../adapters/pdf-frame';
+ 
+-// Local patch: rolling page translation. Read-only: no annotations, figure selection or
+-// quick translation are attached to translated pages.
++// Translated pages are read-only: no annotations, figure selection or quick translation.
+ 
+ /** Paper and ink the reader shows; `compareOriginal` or the original preset means black on white. */
+ export function readerPaper(appearance: ReaderAppearance, compareOriginal: boolean) {
+@@ -19,7 +18,7 @@ export function readerPaper(appearance: ReaderAppearance, compareOriginal: boole
+  * One page of a pdf2zh batch file, drawn `width` CSS pixels wide (same size as the original
+  * page) and recolored with the reader palette exactly like original pages.
+  */
+-export function TranslatedPage({ bytes, pageNumber, width, appearance, compareOriginal = false }: { bytes: Uint8Array; pageNumber: number; width: number; appearance?: ReaderAppearance; compareOriginal?: boolean }) {
++export function TranslatedPage({ bytes, pageNumber, width, appearance, compareOriginal = false, maxPixels = 16_000_000 }: { bytes: Uint8Array; pageNumber: number; width: number; appearance?: ReaderAppearance; compareOriginal?: boolean; maxPixels?: number }) {
+   const canvasRef = useRef<HTMLCanvasElement>(null);
+   const rasterRef = useRef<ImageData | null>(null);
+   const paint = () => {
+@@ -45,8 +44,9 @@ export function TranslatedPage({ bytes, pageNumber, width, appearance, compareOr
+     void pdf.getPage(pageNumber).then(page => {
+       if (cancelled) return;
+       const base = page.getViewport({ scale: 1 });
+-      const density = window.devicePixelRatio || 1;
+-      const viewport = page.getViewport({ scale: Math.max(100, width) / base.width * density });
++      const scale = translatedRenderScale(base, width, window.devicePixelRatio || 1, maxPixels);
++      const viewport = page.getViewport({ scale: scale.pixels });
++      const density = scale.pixels / scale.css;
+       // Render off screen, then recolor into the visible canvas, so the page never flashes white.
+       const scratch = document.createElement('canvas');
+       scratch.width = Math.floor(viewport.width); scratch.height = Math.floor(viewport.height);
+@@ -60,7 +60,7 @@ export function TranslatedPage({ bytes, pageNumber, width, appearance, compareOr
+       });
+     }).catch(() => { if (!cancelled) setError(true); });
+     return () => { cancelled = true; task?.cancel(); };
+-  }, [pdf, pageNumber, width]);
++  }, [pdf, pageNumber, width, maxPixels]);
+   useEffect(() => { try { paintRef.current(); } catch { setError(true); } }, [appearance?.preset, appearance?.paper, appearance?.ink, appearance?.preserveColors, compareOriginal]);
+   if (error) return <div className="document-reader-empty" role="alert">{t('这一页翻译失败')}</div>;
+   return <div className="translated-page" data-testid="translated-page"><canvas ref={canvasRef} aria-label={t('译文')} /></div>;
+@@ -74,9 +74,9 @@ const SLOT_NOTES: Record<Exclude<PageState, 'done'>, string> = {
+  * A page slot in the translated view, exactly as large as the original page so continuous
+  * scrolling, page tracking and the 原文｜譯文 switch keep their positions.
+  */
+-export function TranslatedSlotPage({ hash, page, state, width, height, read, appearance, compareOriginal = false }: {
++export function TranslatedSlotPage({ hash, page, state, width, height, read, appearance, compareOriginal = false, maxPixels }: {
+   hash: string; page: number; state: PageState; width: number; height?: number;
+-  appearance?: ReaderAppearance; compareOriginal?: boolean;
++  appearance?: ReaderAppearance; compareOriginal?: boolean; maxPixels?: number;
+   read: (hash: string, page: number) => Promise<{ bytes: Uint8Array; pageNumber: number } | null>;
+ }) {
+   const [file, setFile] = useState<{ bytes: Uint8Array; pageNumber: number } | null>(null);
+@@ -90,7 +90,7 @@ export function TranslatedSlotPage({ hash, page, state, width, height, read, app
+   }, [hash, page, done, read]);
+   const colors = appearance ? readerPaper(appearance, compareOriginal) : null;
+   return <div className="translated-slot" data-testid="translated-slot" data-state={state} style={{ width, height, ...(colors && { background: colors.paper, color: colors.ink }) }}>
+-    {file ? <TranslatedPage bytes={file.bytes} pageNumber={file.pageNumber} width={width} appearance={appearance} compareOriginal={compareOriginal} />
++    {file ? <TranslatedPage bytes={file.bytes} pageNumber={file.pageNumber} width={width} appearance={appearance} compareOriginal={compareOriginal} maxPixels={maxPixels} />
+       : !done && <p className="translated-slot-note" role="status">{t(SLOT_NOTES[state])}</p>}
+   </div>;
+ }
+diff --git a/outputs/client/src/domain/page-translation.ts b/outputs/client/src/domain/page-translation.ts
+index e4977fb..12aa8d6 100644
+--- a/outputs/client/src/domain/page-translation.ts
++++ b/outputs/client/src/domain/page-translation.ts
+@@ -37,3 +37,10 @@ export function loadBackgroundTranslation(storage: Storage | undefined = default
+ export function saveBackgroundTranslation(value: boolean, storage: Storage | undefined = defaultStorage()): void {
+   try { storage?.setItem(BACKGROUND_KEY, String(value)); } catch { /* Preference only. */ }
+ }
++
++/** CSS scale for `width`, and the canvas scale capped like original pages (density ≤ 2, pixel budget). */
++export function translatedRenderScale(page: { width: number; height: number }, width: number, density: number, maxPixels: number) {
++  const css = Math.max(100, width) / page.width;
++  const output = Math.min(density || 1, 2, Math.sqrt(maxPixels / (page.width * css * page.height * css)));
++  return { css, pixels: css * output };
++}
+diff --git a/outputs/client/tests/page-translation-reader.test.ts b/outputs/client/tests/page-translation-reader.test.ts
+index 36b9008..6dd76e3 100644
+--- a/outputs/client/tests/page-translation-reader.test.ts
++++ b/outputs/client/tests/page-translation-reader.test.ts
+@@ -94,3 +94,14 @@ test('an empty translated slot uses the reader paper color, not white', async ()
+   const original = renderToStaticMarkup(createElement(TranslatedSlotPage, { hash: 'a'.repeat(64), page: 0, state: 'queued', width: 600, height: 800, read: async () => null, appearance: { preset: 'sepia', paper: '#f4ecd8', ink: '#3b2f22', preserveColors: true }, compareOriginal: true } as any));
+   assert.match(original, /background:#ffffff/);
+ });
++
++test('a translated page never asks for more canvas pixels than the reader budget', async () => {
++  const { translatedRenderScale } = await import('../src/domain/page-translation');
++  const letter = { width: 612, height: 792 };
++  const small = translatedRenderScale(letter, 600, 1.5, 16_000_000);
++  assert.equal(small.css, 600 / 612);
++  assert.equal(small.pixels, small.css * 1.5);
++  const huge = translatedRenderScale(letter, 4000, 2, 8_000_000);
++  assert.ok(letter.width * huge.pixels * letter.height * huge.pixels <= 8_000_000 + 1);
++  assert.equal(translatedRenderScale(letter, 600, 3, 1e12).pixels, (600 / 612) * 2, 'density is capped at 2 like original pages');
++});
+-- 
+2.56.0.windows.4
+
