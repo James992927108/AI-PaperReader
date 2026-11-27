@@ -93,6 +93,38 @@ powershell -ExecutionPolicy Bypass -File scripts\build-eatastar.ps1 -Bump minor 
 
 腳本依序：更新版本號 → 跑測試（失敗就停止）→ 建置 → 部署到 `apps\eatastar`（舊版移到 `apps\eatastar-prev`）→ 寫入 `CHANGELOG.md` → 改版號時在 `src\eatastar` commit「Release vX.Y.Z」並打 tag。之後照下方「版本控制」的步驟 commit，並在本資料夾打同版號 tag（流程見 `CLAUDE.md`）。
 
+## 測試
+
+| 範圍 | 指令（在 `src\eatastar\outputs\client`，先 `. ..\..\..\..\scripts\build-env.ps1`） | 說明 |
+|---|---|---|
+| 單元測試 | `pnpm test` | node:test，約 460 項；build 腳本也會跑 |
+| 型別檢查 | `node_modules\.bin\tsc -b` | |
+| 端到端（E2E） | `pnpm e2e` | Playwright 操作已部署的 `apps\eatastar`，用全新的暫存資料夾（`MARGIN_USER_DATA`），不碰你的閱讀資料；要先 build，會實際用本機模型翻譯與聊天，約 2 分鐘 |
+| pdf2zh worker | `apps\pdf2zh\Scripts\python.exe -m unittest discover -s scripts\tests`（在本資料夾） | |
+
+E2E 涵蓋：開 PDF 後背景翻譯開始、原文｜譯文切換停在同一頁、譯文連續捲動頁碼跟著走、譯文模式不能框選圖片、關掉背景翻譯後不再開新批次、對話字體重開後仍記得、本機模型回答聊天。要測其他位置的副本（例如可攜版）：`$env:PAPERREADER_ROOT='D:\某處\AI-PaperReader'; pnpm e2e`。
+
+背景翻譯的狀態會寫進 `data\MarginChat\logs\startup.log`：`page-translation-waiting`（為什麼沒有開始翻：`busy` 聊天回答中、`hidden` 視窗縮小、`starting` 翻譯程式啟動中、`stopped` 連續失敗已暫停）、`page-translation-worker-start`／`-ready`（啟動花了幾毫秒）、`-exit`、`-failed`。
+
+## 打包分享給同事
+
+```powershell
+stop.cmd   # 先關閉 Eatastar 與 Ollama
+powershell -ExecutionPolicy Bypass -File scripts\pack-share.ps1   # 輸出到 downloads\share\
+```
+
+產生兩個 zip，同事解壓到同一個資料夾、執行 `start.cmd` 就能用：
+
+| 檔案 | 內容 | 大小 |
+|---|---|---|
+| `AI-PaperReader-program-vX.Y.Z.zip` | Eatastar、Ollama、Python（含 pdf2zh）、設定與腳本 | 約 1.5 GB |
+| `AI-PaperReader-models-vX.Y.Z.zip` | Ollama 模型（更新程式時不用重新下載） | 約 9 GB |
+
+- 不含個人資料：`data`、`logs`、`papers`、`downloads`、`src`、`apps\eatastar-prev` 都不打包；打包完會掃描內容，出現作者帳號、公司或本機路徑字樣就停止。
+- 換路徑也能用：Python 是獨立的執行環境（不是 venv），設定都用相對路徑。
+- 資料寫在解壓後的 `data\`：`config\portable.json` 讓 `start.ps1` 把 Eatastar 資料放到 `data\MarginChat`；`config\pdf2zh.json` 的 `home` 讓翻譯快取放到 `data\pdf2zh-home`。不需要 junction。
+- 9B 模型不設 `num_gpu 99`，由 Ollama 依對方顯示卡自動分配。
+
 ## 版本控制（git）
 
 本資料夾本身是一個 git repo，只追蹤腳本、README、prompt 和 `patches\`；`apps\`、`models\`、`data\`、`papers\`、`src\` 等都在 `.gitignore`（不是太大、可重建，就是含個人或 NDA 資料）。
