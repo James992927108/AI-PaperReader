@@ -73,7 +73,7 @@ Ollama 估算 VRAM 偏保守，預設只把 33 層中的 31 層放上 GPU，剩�
 | repo | branch | 修改內容 |
 |---|---|---|
 | `src\pdfmathtranslate` | `local/ollama-no-think` | `pdf2zh/translator.py`：Ollama 請求加 `think=False`。沒有這個修改，qwen3.5 每段都會先思考數千 token，2 頁卡 15 分鐘以上 |
-| `src\eatastar` | `local/ollama-nothink-alias` | ① `desktop/model-network.cjs`：模型名稱含 `nothink` 時，請求加 `reasoning_effort: "none"`<br>② 介面預設繁體中文；回答與劃詞翻譯 prompt 加上台灣用語<br>③ `desktop/profile-store.cjs`：沒有存過設定時，預設帶入兩組本機 Ollama 連線<br>④ 繁中介面「這里／那里」改為「這裡／那裡」<br>⑤ `desktop/local-ollama.cjs`：開啟時依 `config\ollama.json` 在背景啟動 Ollama，關閉時停止<br>⑥ 左側欄可收合（頂列左側按鈕或 Ctrl+B），狀態會記住<br>⑦ `src/domain/document-context.ts`：PDF 內容以估算 token 控制在 64k context 內（全文上限 40k token，超過改送相關段落 24k token）；問題與文件沒有共同字詞時改送各頁開頭概覽<br>⑧ 自訂版本號 v1.x（`package.json` 的 `upstreamVersion` 記上游版本）<br>⑨ `src/domain/split-layout.ts`、`src/components/SplitLayout.tsx`：聊天／文件分隔線與側邊欄可拖曳，「版面」選單有 3:7／4:6／5:5／6:4 與自動／左右／上下；各窗格有最小尺寸<br>⑩ `desktop/main.cjs`、`desktop/desktop-bridge.cjs`：結束對話框與選單跟隨介面語言（語言存在 `data\MarginChat\interface-locale.txt`，預設 zh-TW）；關閉時儲存未確認的原因寫入 `data\MarginChat\logs\startup.log`<br>⑪ 資安（v1.1.3）：`src/components/MathMarkdown.tsx` 模型回答不載入任何圖片，`desktop/main.cjs` CSP 拿掉 `img-src https:`，以防 prompt injection 透過圖片網址外洩內容；Electron 44.9.1、KaTeX 0.18.2（`pnpm-workspace.yaml` 加了 override） |
+| `src\eatastar` | `local/ollama-nothink-alias` | ① `desktop/model-network.cjs`：模型名稱含 `nothink` 時，請求加 `reasoning_effort: "none"`<br>② 介面預設繁體中文；回答與劃詞翻譯 prompt 加上台灣用語<br>③ `desktop/profile-store.cjs`：沒有存過設定時，預設帶入兩組本機 Ollama 連線<br>④ 繁中介面「這里／那里」改為「這裡／那裡」<br>⑤ `desktop/local-ollama.cjs`：開啟時依 `config\ollama.json` 在背景啟動 Ollama，關閉時停止；Eatastar 開著時模型常駐（`OLLAMA_KEEP_ALIVE=-1`），關閉時釋放 VRAM；沿用已在執行的 Ollama 時，關閉會要求它卸載所有模型<br>⑥ 左側欄可收合（頂列左側按鈕或 Ctrl+B），狀態會記住<br>⑦ `src/domain/document-context.ts`：PDF 內容以估算 token 控制在 64k context 內（全文上限 40k token，超過改送相關段落 24k token）；問題與文件沒有共同字詞時改送各頁開頭概覽<br>⑧ 自訂版本號 v1.x（`package.json` 的 `upstreamVersion` 記上游版本）<br>⑨ `src/domain/split-layout.ts`、`src/components/SplitLayout.tsx`：聊天／文件分隔線與側邊欄可拖曳，「版面」選單有 3:7／4:6／5:5／6:4 與自動／左右／上下；各窗格有最小尺寸<br>⑩ `desktop/main.cjs`、`desktop/desktop-bridge.cjs`：結束對話框與選單跟隨介面語言（語言存在 `data\MarginChat\interface-locale.txt`，預設 zh-TW）；關閉時儲存未確認的原因寫入 `data\MarginChat\logs\startup.log`<br>⑪ 資安（v1.1.3）：`src/components/MathMarkdown.tsx` 模型回答不載入任何圖片，`desktop/main.cjs` CSP 拿掉 `img-src https:`，以防 prompt injection 透過圖片網址外洩內容；Electron 44.9.1、KaTeX 0.18.2（`pnpm-workspace.yaml` 加了 override） |
 
 ## 版本號（本機自訂，與上游無關）
 
@@ -111,7 +111,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build-eatastar.ps1 -Bump minor 
 - 工作管理員的「共用 GPU 記憶體」是系統 RAM 透過 PCIe 借給 GPU 用，頻寬遠低於 VRAM。Ollama 自己會把放不下的層交給 CPU 跑，這比讓 GPU 經 PCIe 讀共用記憶體快，所以不必刻意使用共用記憶體。
 - 建議在 NVIDIA 控制面板 → 管理 3D 設定 → 程式設定 → 加入 `apps\ollama\lib\ollama\llama-server.exe`（實際在 GPU 上跑模型的是它，不是 `ollama.exe`）→「CUDA - 系統記憶體後援原則」設為「偏好無系統記憶體後援」，避免 VRAM 被其他程式佔走時，驅動程式偷偷把模型搬到共用記憶體而突然變慢。設成無後援後，VRAM 不夠時會直接載入失敗並顯示錯誤，而不是默默變慢。這台電腦目前沒有安裝 NVIDIA 控制面板，可從 Microsoft Store 安裝「NVIDIA Control Panel」。
 - Ollama 設定集中在 `config\ollama.json`（執行檔、模型位置、context 長度、flash attention、`q8_0` KV cache、停用雲端模型）。Eatastar 自動啟動 Ollama 與 `scripts\env.ps1` 讀的是同一份。`q8_0` KV cache 讓 KV cache 少佔一半 VRAM。
-- Eatastar 啟動時若 Ollama 已在執行（例如正在翻譯），會直接沿用，關閉 Eatastar 時也不會停掉它。
+- Eatastar 啟動時若 Ollama 已在執行（例如正在翻譯），會直接沿用，關閉 Eatastar 時不會停掉它，但會要求它卸載所有模型（正在跑的 pdf2zh 下一段會自動重新載入，約 5 秒）。
+- 模型常駐：Eatastar 自己啟動的 Ollama 設定 `OLLAMA_KEEP_ALIVE=-1`，開著 Eatastar 期間模型不會因閒置被卸載；代價是獨顯一直維持供電（閒置約 3–6 W）。`translate.cmd` 單獨啟動的 Ollama 仍是閒置 5 分鐘卸載。
 
 ## 升級
 
