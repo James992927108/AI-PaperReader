@@ -95,6 +95,14 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
 
+class EventCleanupTest(unittest.TestCase):
+    def test_rejected_request_does_not_keep_its_cancel_event(self):
+        worker = Worker(translate=lambda **kwargs: (b"M", b"D"), out=lambda message: None, select=keep)
+        worker.register("x")
+        worker.handle({"id": "x", "pages": [1]})
+        self.assertNotIn("x", worker._events)
+
+
 class SelectPagesTest(unittest.TestCase):
     def test_batch_file_holds_only_the_requested_pages(self):
         messages, selected = [], []

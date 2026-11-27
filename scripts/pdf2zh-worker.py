@@ -76,6 +76,8 @@ class Worker:
     def handle(self, request):
         request_id = request.get("id")
         if not _valid(request):
+            with self._lock:
+                self._events.pop(request_id, None)
             self._out({"id": request_id, "ok": False, "error": "invalid request", "cancelled": False})
             return
         self.register(request_id)

@@ -19,3 +19,4 @@
 
 # Python bytecode from scripts/tests
 __pycache__/
+.superpowers/
