@@ -1,0 +1,57 @@
+From b3fa18718f8fcc14ed192de1495074afea0cd9be Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 11:20:17 +0800
+Subject: [PATCH] Page translation: translated page is not squeezed into the
+ 250px stage
+
+Found in the end-to-end run: reusing .document-page-stage (fixed 250px wide)
+offset the canvas and clipped its right side.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/src/components/TranslatedPage.tsx     | 2 +-
+ outputs/client/src/styles.css                        | 3 ++-
+ outputs/client/tests/page-translation-reader.test.ts | 7 +++++++
+ 3 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/outputs/client/src/components/TranslatedPage.tsx b/outputs/client/src/components/TranslatedPage.tsx
+index 039233a..1239e7a 100644
+--- a/outputs/client/src/components/TranslatedPage.tsx
++++ b/outputs/client/src/components/TranslatedPage.tsx
+@@ -33,5 +33,5 @@ export function TranslatedPage({ bytes, pageNumber, availableWidth, zoom }: { by
+     return () => { cancelled = true; task?.cancel(); };
+   }, [pdf, pageNumber, availableWidth, zoom]);
+   if (error) return <div className="document-reader-empty" role="alert">{t('这一页翻译失败')}</div>;
+-  return <div className="document-page-stage translated-page" data-testid="translated-page"><canvas ref={canvasRef} aria-label={t('译文')} /></div>;
++  return <div className="translated-page" data-testid="translated-page"><canvas ref={canvasRef} aria-label={t('译文')} /></div>;
+ }
+diff --git a/outputs/client/src/styles.css b/outputs/client/src/styles.css
+index 5ceb05a..332fbbe 100644
+--- a/outputs/client/src/styles.css
++++ b/outputs/client/src/styles.css
+@@ -458,5 +458,6 @@ body.pane-resizing iframe, body.pane-resizing canvas { pointer-events: none; }
+ .page-translation-switch .document-view-switch button { padding: 3px 10px; }
+ .page-translation-note { font-size: 12px; opacity: .75; white-space: nowrap; }
+ .page-translation-background { display: flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; cursor: pointer; }
+-.page-translation-view { display: flex; justify-content: center; padding: 16px 0; }
++.page-translation-view { display: flex; justify-content: center; padding: 16px 0; min-width: fit-content; }
++.translated-page { flex: none; }
+ .translated-page canvas { display: block; background: #fff; box-shadow: 0 1px 4px rgb(0 0 0 / .18); }
+diff --git a/outputs/client/tests/page-translation-reader.test.ts b/outputs/client/tests/page-translation-reader.test.ts
+index 4daea1c..039b36c 100644
+--- a/outputs/client/tests/page-translation-reader.test.ts
++++ b/outputs/client/tests/page-translation-reader.test.ts
+@@ -59,3 +59,10 @@ test('the background switch reflects the saved choice', () => {
+   assert.match(render({ active: false, status: 'queued', background: true, onToggle: noop, onRetry: noop, onBackground: noop }), /type="checkbox"[^>]*checked/);
+   assert.doesNotMatch(render({ active: false, status: 'queued', background: false, onToggle: noop, onRetry: noop, onBackground: noop }), /type="checkbox"[^>]*checked/);
+ });
++
++test('the translated page is not squeezed into the 250px original-page stage', async () => {
++  const { TranslatedPage } = await import('../src/components/TranslatedPage');
++  const markup = renderToStaticMarkup(createElement(TranslatedPage, { bytes: new Uint8Array(), pageNumber: 1, availableWidth: 500, zoom: 1 }));
++  assert.match(markup, /data-testid="translated-page"/);
++  assert.doesNotMatch(markup, /document-page-stage/); // documents.css fixes that class to width: 250px
++});
+-- 
+2.56.0.windows.4
+

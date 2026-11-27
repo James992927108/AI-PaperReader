@@ -1,0 +1,83 @@
+From 47ee8aa4372ed14d283ea5ee78f077ac34c12a27 Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 11:09:38 +0800
+Subject: [PATCH] Desktop: MARGIN_USER_DATA selects an isolated profile for
+ end-to-end tests
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/main.cjs              |  4 +++-
+ outputs/client/tests/desktop-startup.test.ts | 14 ++++++++++----
+ 2 files changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/outputs/client/desktop/main.cjs b/outputs/client/desktop/main.cjs
+index ebf4713..b635c68 100644
+--- a/outputs/client/desktop/main.cjs
++++ b/outputs/client/desktop/main.cjs
+@@ -19,7 +19,9 @@ const interactiveSmoke = smoke && process.argv.includes('--interactive');
+ const hiddenSmoke = smoke && process.argv.includes('--hidden');
+ const profile = smoke
+   ? process.env.MARGIN_TEST_USER_DATA ? resolve(process.env.MARGIN_TEST_USER_DATA) : join(app.getPath('temp'), `LearnSomethingSmoke-${process.pid}`)
+-  : join(app.getPath('appData'), 'MarginChat');
++  // Local patch: MARGIN_USER_DATA runs a normal (non-smoke) start against an isolated profile,
++  // so end-to-end tests never touch the reader's own library.
++  : process.env.MARGIN_USER_DATA ? resolve(process.env.MARGIN_USER_DATA) : join(app.getPath('appData'), 'MarginChat');
+ // Keep the original profile and app identity so upgrades retain chats and keys.
+ app.setName('AI-Embedded Paper PDF Reader');
+ app.setPath('userData', profile);
+diff --git a/outputs/client/tests/desktop-startup.test.ts b/outputs/client/tests/desktop-startup.test.ts
+index 4dd2c17..437681e 100644
+--- a/outputs/client/tests/desktop-startup.test.ts
++++ b/outputs/client/tests/desktop-startup.test.ts
+@@ -60,7 +60,7 @@ function startupHarness(options: { writeFails?: boolean; existingSize?: number }
+ }
+ 
+ type CodeCacheState = { build?: string; clearCalls: number; fail?: boolean };
+-type HarnessOptions = { smoke?: boolean; ownsLock?: boolean; listenAutomatically?: boolean; codeCache?: CodeCacheState };
++type HarnessOptions = { env?: Record<string, string>; smoke?: boolean; ownsLock?: boolean; listenAutomatically?: boolean; codeCache?: CodeCacheState };
+ 
+ function mainHarness(options: HarnessOptions = {}) {
+   const startup = startupHarness();
+@@ -72,18 +72,19 @@ function mainHarness(options: HarnessOptions = {}) {
+   const reports: string[] = [];
+   const exitCodes: number[] = [];
+   const switches = new Map<string, string>();
++  const paths = new Map<string, string>();
+   const codeCache: CodeCacheState = options.codeCache ?? { clearCalls: 0 };
+   let serverOptions: any;
+   const fakeProcess = Object.assign(new EventEmitter(), {
+     argv: options.smoke ? ['MarginChat.exe', '--smoke-test'] : ['MarginChat.exe'],
+-    env: options.smoke ? { MARGIN_TEST_USER_DATA: 'C:/virtual/smoke', MARGIN_SMOKE_REPORT: 'C:/virtual/report.json' } : {},
++    env: { ...(options.smoke ? { MARGIN_TEST_USER_DATA: 'C:/virtual/smoke', MARGIN_SMOKE_REPORT: 'C:/virtual/report.json' } : {}), ...options.env },
+     pid: 1234,
+   });
+   const app = Object.assign(new EventEmitter(), {
+     isPackaged: true,
+     commandLine: { appendSwitch(name: string, value: string) { switches.set(name, value); } },
+     setName() {},
+-    setPath() {},
++    setPath(name: string, value: string) { paths.set(name, value); },
+     getPath() { return 'C:/virtual/app-data'; },
+     getVersion() { return '0.1.2'; },
+     requestSingleInstanceLock() { return options.ownsLock !== false; },
+@@ -186,7 +187,7 @@ function mainHarness(options: HarnessOptions = {}) {
+   }, { filename: 'desktop/main.cjs' });
+   return {
+     ...startup, ready, page, trace, windows, dialogs, reports, exitCodes, switches,
+-    app, server, process: fakeProcess,
++    app, server, process: fakeProcess, paths,
+     get serverOptions() { return serverOptions; },
+     logEntries() {
+       return [...startup.files.values()].flatMap(value => value.trim().split('\n').map(line => JSON.parse(line)));
+@@ -409,3 +410,8 @@ test('startup deadlines preserve results and rejection errors while always clear
+   assert.equal(startup.timers.size, 0);
+   assert.equal(startup.cleared.length, 3);
+ });
++
++test('MARGIN_USER_DATA points a normal start at an isolated profile for end-to-end tests', () => {
++  assert.equal(mainHarness().paths.get('userData'), join('C:/virtual/app-data', 'MarginChat'));
++  assert.equal(mainHarness({ env: { MARGIN_USER_DATA: 'C:/virtual/e2e-profile' } }).paths.get('userData'), require('node:path').resolve('C:/virtual/e2e-profile'));
++});
+-- 
+2.56.0.windows.4
+

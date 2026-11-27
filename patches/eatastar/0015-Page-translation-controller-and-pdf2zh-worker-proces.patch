@@ -1,0 +1,407 @@
+From 3200137625c9587ca69bce6184b88b5ecf750e06 Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 10:59:53 +0800
+Subject: [PATCH] Page translation: controller and pdf2zh worker process
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/local-ollama.cjs       |   6 +-
+ outputs/client/desktop/page-translation.cjs   | 153 +++++++++++++
+ outputs/client/tests/page-translation.test.ts | 203 ++++++++++++++++++
+ 3 files changed, 358 insertions(+), 4 deletions(-)
+ create mode 100644 outputs/client/desktop/page-translation.cjs
+ create mode 100644 outputs/client/tests/page-translation.test.ts
+
+diff --git a/outputs/client/desktop/local-ollama.cjs b/outputs/client/desktop/local-ollama.cjs
+index de47c75..5f1d128 100644
+--- a/outputs/client/desktop/local-ollama.cjs
++++ b/outputs/client/desktop/local-ollama.cjs
+@@ -21,15 +21,13 @@ const { existsSync, readFileSync, mkdirSync, openSync, closeSync } = require('no
+ const { dirname, join, resolve, parse } = require('node:path');
+ const { spawn } = require('node:child_process');
+ 
+-const CONFIG_RELATIVE = join('config', 'ollama.json');
+-
+ // Search the reader folder and at most two parents (e.g. <root>/apps/<reader>),
+ // so an unrelated config higher up the drive is never picked up.
+-function findConfig(startDir, levels = 3) {
++function findConfig(startDir, levels = 3, name = 'ollama.json') {
+   let dir = resolve(startDir);
+   const { root } = parse(dir);
+   for (let level = 0; level < levels; level++) {
+-    const candidate = join(dir, CONFIG_RELATIVE);
++    const candidate = join(dir, 'config', name);
+     if (existsSync(candidate)) return candidate;
+     if (dir === root) break;
+     dir = dirname(dir);
+diff --git a/outputs/client/desktop/page-translation.cjs b/outputs/client/desktop/page-translation.cjs
+new file mode 100644
+index 0000000..5770671
+--- /dev/null
++++ b/outputs/client/desktop/page-translation.cjs
+@@ -0,0 +1,153 @@
++/**
++ * Local patch: rolling page translation. While a PDF is read, the current page and the
++ * four after it are translated in the background by a resident pdf2zh worker
++ * (scripts/pdf2zh-worker.py in the parent folder), one batch at a time.
++ *
++ * Enabled only when config/pdf2zh.json is found next to config/ollama.json.
++ * No batch starts while a model answer is streaming (chat first) or the window is hidden.
++ * Two worker crashes in a row stop automatic translation for this session; an explicit
++ * retry still works.
++ */
++const { spawn } = require('node:child_process');
++const { readFileSync } = require('node:fs');
++const { dirname, resolve } = require('node:path');
++const { randomUUID } = require('node:crypto');
++const { findConfig } = require('./local-ollama.cjs');
++const { nextBatch, inWindow } = require('./page-translation-schedule.cjs');
++
++const FIELDS = ['python', 'worker', 'prompt', 'model', 'langIn', 'langOut'];
++
++function loadPdf2zhConfig(startDir) {
++  const configPath = findConfig(startDir, 3, 'pdf2zh.json');
++  if (!configPath) return null;
++  const raw = JSON.parse(readFileSync(configPath, 'utf8'));
++  for (const field of FIELDS) if (typeof raw[field] !== 'string' || !raw[field]) throw new Error(`pdf2zh config is missing ${field}`);
++  const base = dirname(configPath);
++  return {
++    python: resolve(base, raw.python), worker: resolve(base, raw.worker), prompt: resolve(base, raw.prompt),
++    model: raw.model, langIn: raw.langIn, langOut: raw.langOut, configPath,
++    cacheLimitBytes: (Number(raw.cacheLimitMB) > 0 ? Number(raw.cacheLimitMB) : 2048) * 1024 * 1024,
++  };
++}
++
++/** Spawns the worker; stdout lines that are not JSON objects (library chatter) are ignored. */
++function createWorkerProcess(config, { env = process.env, spawnProcess = spawn } = {}) {
++  const child = spawnProcess(config.python, [config.worker, '--config', config.configPath], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
++  let onMessage = () => {}, onExit = () => {}, buffer = '';
++  child.stdout.setEncoding?.('utf8');
++  child.stdout.on('data', chunk => {
++    buffer += chunk;
++    let index;
++    while ((index = buffer.indexOf('\n')) >= 0) {
++      const line = buffer.slice(0, index).trim(); buffer = buffer.slice(index + 1);
++      if (!line.startsWith('{')) continue;
++      try { onMessage(JSON.parse(line)); } catch { /* Not a protocol line. */ }
++    }
++  });
++  child.stderr?.on('data', () => {});
++  let exited = false;
++  const exit = () => { if (!exited) { exited = true; onExit(); } };
++  child.on('exit', exit); child.on('error', exit);
++  return {
++    send(message) { if (!exited) child.stdin.write(JSON.stringify(message) + '\n'); },
++    onMessage(handler) { onMessage = handler; },
++    onExit(handler) { onExit = handler; },
++    kill() { exited = true; try { child.kill(); } catch { /* Already gone. */ } },
++  };
++}
++
++function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus, log = () => {} }) {
++  const docs = new Map();
++  let active = null, worker = null, ready = false, running = null, crashes = 0, stopped = false;
++
++  const emit = () => {
++    const doc = active && docs.get(active);
++    if (!doc) return;
++    onStatus({ hash: active, done: [...doc.done].sort((a, b) => a - b), running: running?.hash === active ? [...running.pages] : [], failed: [...doc.failed].sort((a, b) => a - b), stopped });
++  };
++  const stillUseful = () => {
++    const doc = docs.get(active);
++    if (!running || !doc || running.hash !== active) return false;
++    if (doc.wanted !== null) return running.pages.includes(doc.wanted);
++    return doc.auto && running.pages.some(page => inWindow(page, doc.current));
++  };
++  const cancelIfStale = () => {
++    if (running && !running.cancelled && !stillUseful()) { running.cancelled = true; worker?.send({ cancel: running.id }); }
++  };
++
++  function ensureWorker() {
++    if (worker) return;
++    const current = startWorker();
++    worker = current; ready = false;
++    current.onMessage(message => { if (worker === current) void handle(message); });
++    current.onExit(() => {
++      if (worker !== current) return;
++      worker = null; ready = false;
++      if (running) { log('page-translation-worker-exit', { pages: running.pages.length }); running = null; crashes++; if (crashes >= 2) stopped = true; }
++      emit();
++    });
++  }
++
++  function pump() {
++    if (running) return;
++    const doc = active && docs.get(active);
++    if (!doc || isBusy() || !isVisible()) return;
++    let pages = [];
++    if (doc.wanted !== null && !doc.done.has(doc.wanted)) pages = [doc.wanted];
++    else if (doc.auto && !stopped) pages = nextBatch({ current: doc.current, pageCount: doc.pageCount, done: doc.done, blocked: doc.failed });
++    if (!pages.length) return;
++    ensureWorker();
++    if (!ready) return;
++    running = { id: randomUUID(), hash: active, pages, cancelled: false, output: store.batchPath(active, pages) };
++    worker.send({ id: running.id, source: store.sourcePath(active), pages, output: running.output });
++    emit();
++  }
++
++  async function handle(message) {
++    if (message?.ready === true) { ready = true; pump(); return; }
++    if (!running || message?.id !== running.id) return;
++    const finished = running, doc = docs.get(finished.hash);
++    if (message.ok === true) {
++      await store.recordBatch(finished.hash, finished.pages, finished.output);
++      for (const page of finished.pages) { doc.done.add(page); doc.failed.delete(page); }
++      crashes = 0;
++    } else if (!message.cancelled) {
++      await store.recordFailure(finished.hash, finished.pages);
++      for (const page of finished.pages) doc.failed.add(page);
++      log('page-translation-failed', { pages: finished.pages.length });
++    }
++    if (doc.wanted !== null && finished.pages.includes(doc.wanted) && !message.cancelled) doc.wanted = null;
++    running = null;
++    emit();
++    pump();
++  }
++
++  return {
++    async open(hash, bytes, pageCount) {
++      const saved = await store.open(hash, bytes);
++      docs.set(hash, { pageCount, done: new Set(saved.done), failed: new Set(saved.failed), current: 0, auto: false, wanted: null });
++      await store.prune(hash).catch(() => 0);
++    },
++    setPage(hash, page, { auto }) {
++      const doc = docs.get(hash);
++      if (!doc) return;
++      active = hash; doc.current = page; doc.auto = auto; doc.wanted = auto ? null : page;
++      cancelIfStale(); emit(); pump();
++    },
++    retry(hash, page) {
++      const doc = docs.get(hash);
++      if (!doc) return;
++      active = hash; doc.failed.delete(page); doc.wanted = page;
++      void store.clearFailure(hash, page);
++      cancelIfStale(); emit(); pump();
++    },
++    read: (hash, page) => store.readPage(hash, page),
++    kick() { pump(); },
++    async dispose() {
++      if (running) worker?.send({ cancel: running.id });
++      worker?.kill(); worker = null; running = null;
++    },
++  };
++}
++
++module.exports = { createPageTranslation, createWorkerProcess, loadPdf2zhConfig };
+diff --git a/outputs/client/tests/page-translation.test.ts b/outputs/client/tests/page-translation.test.ts
+new file mode 100644
+index 0000000..5245c19
+--- /dev/null
++++ b/outputs/client/tests/page-translation.test.ts
+@@ -0,0 +1,203 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { EventEmitter } from 'node:events';
++import { PassThrough } from 'node:stream';
++import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
++import { fileURLToPath } from 'node:url';
++import { join } from 'node:path';
++import { createRequire } from 'node:module';
++
++const require = createRequire(import.meta.url);
++const { createPageTranslation, createWorkerProcess, loadPdf2zhConfig } = require('../desktop/page-translation.cjs');
++
++const A = 'a'.repeat(64), B = 'b'.repeat(64);
++const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); };
++
++function memoryStore(initial: Record<string, number[]> = {}) {
++  const done = new Map(Object.entries(initial).map(([hash, pages]) => [hash, new Set(pages)]));
++  const failed = new Map<string, Set<number>>();
++  const get = (map: Map<string, Set<number>>, hash: string) => { if (!map.has(hash)) map.set(hash, new Set()); return map.get(hash)!; };
++  return {
++    async open(hash: string) { return { hasSource: true, done: [...get(done, hash)], failed: [...get(failed, hash)] }; },
++    sourcePath: (hash: string) => `/store/${hash}/source.pdf`,
++    batchPath: (hash: string, pages: number[]) => `/store/${hash}/batch-${pages[0] + 1}-${pages[pages.length - 1] + 1}.pdf`,
++    async recordBatch(hash: string, pages: number[]) { for (const page of pages) get(done, hash).add(page); },
++    async recordFailure(hash: string, pages: number[]) { for (const page of pages) get(failed, hash).add(page); },
++    async clearFailure(hash: string, page: number) { get(failed, hash).delete(page); },
++    async readPage(hash: string, page: number) { return get(done, hash).has(page) ? new Uint8Array([page]) : null; },
++    async prune() { return 0; },
++  };
++}
++
++function harness({ store = memoryStore(), busy = false, visible = true } = {}) {
++  const workers: any[] = [];
++  const statuses: any[] = [];
++  const state = { busy, visible };
++  const startWorker = () => {
++    const worker: any = { sent: [] as any[], killed: false, handlers: {} as any };
++    worker.send = (message: any) => worker.sent.push(message);
++    worker.onMessage = (handler: any) => { worker.handlers.message = handler; };
++    worker.onExit = (handler: any) => { worker.handlers.exit = handler; };
++    worker.kill = () => { worker.killed = true; };
++    worker.reply = async (message: any) => { worker.handlers.message(message); await settle(); };
++    worker.exit = async () => { worker.handlers.exit(); await settle(); };
++    workers.push(worker);
++    return worker;
++  };
++  const controller = createPageTranslation({ store, startWorker, isBusy: () => state.busy, isVisible: () => state.visible, onStatus: (status: any) => statuses.push(status) });
++  const requests = () => workers.flatMap(worker => worker.sent.filter((message: any) => message.pages));
++  return { controller, workers, statuses, state, requests, worker: () => workers[workers.length - 1] };
++}
++
++async function ready(h: ReturnType<typeof harness>) { await settle(); await h.worker().reply({ ready: true }); }
++const last = <T,>(items: T[]) => items[items.length - 1];
++
++test('reading page 1 translates pages 1-3 first, then 4-5, one batch at a time', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  assert.deepEqual(h.requests().map(r => r.pages), [[0, 1, 2]]);
++  assert.equal(h.requests()[0].source, `/store/${A}/source.pdf`);
++  assert.equal(h.requests()[0].output, `/store/${A}/batch-1-3.pdf`);
++  await h.worker().reply({ id: h.requests()[0].id, ok: true });
++  assert.deepEqual(h.requests().map(r => r.pages), [[0, 1, 2], [3, 4]]);
++  assert.deepEqual(last(h.statuses).done, [0, 1, 2]);
++  assert.deepEqual(last(h.statuses).running, [3, 4]);
++});
++
++test('nothing starts while an answer is streaming or the window is hidden', async () => {
++  const h = harness({ busy: true });
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await settle();
++  assert.equal(h.requests().length, 0);
++  h.state.busy = false; h.state.visible = false;
++  h.controller.kick(); await settle();
++  assert.equal(h.requests().length, 0);
++  h.state.visible = true;
++  h.controller.kick(); await ready(h);
++  assert.deepEqual(h.requests().map(r => r.pages), [[0, 1, 2]]);
++});
++
++test('with background translation off only the requested page is translated', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 7, { auto: false });
++  await ready(h);
++  await h.worker().reply({ id: h.requests()[0].id, ok: true });
++  assert.deepEqual(h.requests().map(r => r.pages), [[7]]);
++});
++
++test('jumping far cancels the running batch and restarts at the new page', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 2, { auto: true });
++  await ready(h);
++  const first = h.requests()[0];
++  h.controller.setPage(A, 79, { auto: true }); await settle();
++  assert.deepEqual(last(h.worker().sent), { cancel: first.id });
++  await h.worker().reply({ id: first.id, ok: false, error: 'task cancelled', cancelled: true });
++  assert.deepEqual(last(h.requests()).pages, [79, 80, 81]);
++  assert.deepEqual(last(h.statuses).failed, []);
++});
++
++test('moving within the window lets the running batch finish', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  h.controller.setPage(A, 1, { auto: true }); await settle();
++  assert.equal(h.worker().sent.some((m: any) => m.cancel), false);
++});
++
++test('switching documents cancels the old batch and starts the new document', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  const first = h.requests()[0];
++  await h.controller.open(B, new Uint8Array(), 10);
++  h.controller.setPage(B, 0, { auto: true }); await settle();
++  assert.deepEqual(last(h.worker().sent), { cancel: first.id });
++  await h.worker().reply({ id: first.id, ok: false, error: 'task cancelled', cancelled: true });
++  assert.equal(last(h.requests()).source, `/store/${B}/source.pdf`);
++});
++
++test('a crashed worker is restarted, and two crashes in a row stop auto translation', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  await h.worker().exit();
++  assert.deepEqual(last(h.statuses).failed, []);
++  h.controller.kick(); await ready(h);
++  assert.equal(h.workers.length, 2);
++  assert.deepEqual(last(h.requests()).pages, [0, 1, 2]);
++  await h.worker().exit();
++  assert.equal(last(h.statuses).stopped, true);
++  h.controller.kick(); await settle();
++  assert.equal(h.workers.length, 2);
++  h.controller.retry(A, 4); await ready(h);
++  assert.deepEqual(last(h.requests()).pages, [4]);
++});
++
++test('pages translated in an earlier session are not requested again', async () => {
++  const h = harness({ store: memoryStore({ [A]: [0, 1, 2] }) });
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  assert.deepEqual(h.requests().map(r => r.pages), [[3, 4]]);
++  assert.deepEqual([...(await h.controller.read(A, 1))!], [1]);
++});
++
++test('a failed batch is skipped and can be retried page by page', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  await h.worker().reply({ id: h.requests()[0].id, ok: false, error: 'ollama down', cancelled: false });
++  assert.deepEqual(last(h.statuses).failed, [0, 1, 2]);
++  assert.deepEqual(last(h.requests()).pages, [3, 4]);
++  await h.worker().reply({ id: last(h.requests()).id, ok: true });
++  h.controller.retry(A, 1); await settle();
++  assert.deepEqual(last(h.requests()).pages, [1]);
++});
++
++test('worker output lines that are not JSON are ignored', async () => {
++  const child: any = new EventEmitter();
++  child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.stdin = new PassThrough();
++  child.kill = () => {};
++  let spawned: any;
++  const worker = createWorkerProcess({ python: 'py.exe', worker: 'w.py', configPath: 'c.json' }, { env: { OLLAMA_HOST: 'http://127.0.0.1:11434' }, spawnProcess: (file: string, args: string[], options: any) => { spawned = { file, args, options }; return child; } });
++  const messages: any[] = [];
++  worker.onMessage((message: any) => messages.push(message));
++  child.stdout.write('not in git repo\n{"ready": true}\n');
++  await settle();
++  assert.deepEqual(messages, [{ ready: true }]);
++  assert.equal(spawned.file, 'py.exe');
++  assert.deepEqual(spawned.args, ['w.py', '--config', 'c.json']);
++  assert.equal(spawned.options.env.OLLAMA_HOST, 'http://127.0.0.1:11434');
++  assert.equal(spawned.options.windowsHide, true);
++  const written: string[] = [];
++  child.stdin.on('data', (chunk: Buffer) => written.push(chunk.toString()));
++  worker.send({ cancel: 'x' }); await settle();
++  assert.equal(written.join(''), '{"cancel":"x"}\n');
++});
++
++test('the pdf2zh config is optional and resolves paths relative to itself', () => {
++  const root = fileURLToPath(new URL('../../../work/page-translation-tests/', import.meta.url));
++  mkdirSync(root, { recursive: true });
++  const base = mkdtempSync(join(root, 'config-'));
++  try {
++    const appDir = join(base, 'apps', 'reader'); mkdirSync(appDir, { recursive: true });
++    assert.equal(loadPdf2zhConfig(appDir), null);
++    mkdirSync(join(base, 'config'));
++    writeFileSync(join(base, 'config', 'pdf2zh.json'), JSON.stringify({ python: '../apps/pdf2zh/Scripts/python.exe', worker: '../scripts/pdf2zh-worker.py', prompt: '../scripts/prompt-zh-TW.txt', model: 'qwen3.5-9b-nothink', langIn: 'en', langOut: 'zh-TW', cacheLimitMB: 2048 }));
++    const config = loadPdf2zhConfig(appDir);
++    assert.equal(config.python, join(base, 'apps', 'pdf2zh', 'Scripts', 'python.exe'));
++    assert.equal(config.worker, join(base, 'scripts', 'pdf2zh-worker.py'));
++    assert.equal(config.configPath, join(base, 'config', 'pdf2zh.json'));
++    assert.equal(config.cacheLimitBytes, 2048 * 1024 * 1024);
++  } finally { rmSync(base, { recursive: true, force: true }); }
++});
+-- 
+2.56.0.windows.4
+

@@ -1,0 +1,420 @@
+From c5c7bdb551c01c1a273c4e4c6d49a6471f4294e6 Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 11:05:56 +0800
+Subject: [PATCH] Page translation: reader toggle and translated page view
+
+PDF toolbar gets an original | translation switch with the page state, a retry
+for failed pages and a background switch (remembered, on by default). The
+translated view shows the same page from the pdf2zh batch file, read-only and
+single page; mostly-Chinese documents are not translated ahead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/src/adapters/desktop.ts        |  9 +++
+ .../client/src/components/DocumentReader.tsx  | 40 ++++++++++--
+ .../src/components/PageTranslationSwitch.tsx  | 30 +++++++++
+ .../client/src/components/ReaderToolbar.tsx   |  3 +
+ .../client/src/components/TranslatedPage.tsx  | 37 +++++++++++
+ outputs/client/src/domain/page-translation.ts | 39 ++++++++++++
+ outputs/client/src/i18n/messages.ts           |  9 +++
+ outputs/client/src/i18n/traditional.ts        |  9 +++
+ outputs/client/src/styles.css                 |  8 +++
+ .../tests/page-translation-reader.test.ts     | 61 +++++++++++++++++++
+ 10 files changed, 241 insertions(+), 4 deletions(-)
+ create mode 100644 outputs/client/src/components/PageTranslationSwitch.tsx
+ create mode 100644 outputs/client/src/components/TranslatedPage.tsx
+ create mode 100644 outputs/client/src/domain/page-translation.ts
+ create mode 100644 outputs/client/tests/page-translation-reader.test.ts
+
+diff --git a/outputs/client/src/adapters/desktop.ts b/outputs/client/src/adapters/desktop.ts
+index 2c53ea3..4f4ec68 100644
+--- a/outputs/client/src/adapters/desktop.ts
++++ b/outputs/client/src/adapters/desktop.ts
+@@ -14,6 +14,15 @@ export interface DesktopBridge {
+     abort?: (id?: string) => Promise<void>;
+     upgradeNeeded?: () => Promise<boolean>;
+   };
++  // Local patch: rolling page translation.
++  pageTranslation?: {
++    enabled: () => Promise<boolean>;
++    open: (hash: string, bytes: Uint8Array, pageCount: number) => Promise<void>;
++    setPage: (hash: string, page: number, auto: boolean) => Promise<void>;
++    retry: (hash: string, page: number) => Promise<void>;
++    read: (hash: string, page: number) => Promise<Uint8Array | null>;
++    onStatus: (handler: (status: import('../domain/page-translation').PageTranslationStatus) => void) => () => void;
++  };
+ }
+ declare global { interface Window { learnSomething?: DesktopBridge } }
+ export const desktop = () => window.learnSomething;
+diff --git a/outputs/client/src/components/DocumentReader.tsx b/outputs/client/src/components/DocumentReader.tsx
+index 1bcc29d..5ba0211 100644
+--- a/outputs/client/src/components/DocumentReader.tsx
++++ b/outputs/client/src/components/DocumentReader.tsx
+@@ -17,6 +17,9 @@ import { resolvePdfDestination, type PdfLink } from '../adapters/pdf-links';
+ import { markReaderSearch } from '../adapters/reader-search';
+ import { readerAnnotationRange } from '../adapters/reader-location';
+ import { getDocumentBytes } from '../adapters/storage';
++import { desktop } from '../adapters/desktop';
++import { documentHash, loadBackgroundTranslation, pageStatus, saveBackgroundTranslation, shouldAutoTranslate, type PageTranslationStatus } from '../domain/page-translation';
++import { TranslatedPage } from './TranslatedPage';
+ import { loadReaderAppearance, loadReaderPosition, saveReaderAppearance, saveReaderPosition } from '../adapters/reader';
+ import { colorLuminance, readerTheme } from '../domain/reader';
+ import { usesRelevantContext, type DocumentContextMode } from '../domain/document-context';
+@@ -62,6 +65,11 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+   const [view, setView] = useState(initial.view), [layout, setLayout] = useState<'paged' | 'continuous'>(initial.layout || 'continuous');
+   const [zoom, setZoom] = useState(initial.zoom), [appearance, setAppearance] = useState(loadReaderAppearance);
+   const [compareOriginal, setCompareOriginal] = useState(false);
++  // Local patch: rolling page translation (desktop only, needs config/pdf2zh.json).
++  const pageTranslation = desktop()?.pageTranslation;
++  const [ptHash, setPtHash] = useState<string | null>(null), [ptStatus, setPtStatus] = useState<PageTranslationStatus | null>(null);
++  const [translated, setTranslated] = useState(false), [background, setBackground] = useState(loadBackgroundTranslation);
++  const [ptBytes, setPtBytes] = useState<Uint8Array | null>(null);
+   const [appearanceSaved, setAppearanceSaved] = useState(true), [positionSaved, setPositionSaved] = useState(true);
+   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null), [loading, setLoading] = useState(source.kind === 'pdf');
+   const [fileError, setFileError] = useState(''), [availableWidth, setAvailableWidth] = useState(700);
+@@ -104,7 +112,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+   const linkController = useRef<AbortController | null>(null);
+   const pendingLink = useRef<{ pageIndex: number; x: number; y: number } | null>(null);
+   useEffect(() => () => linkController.current?.abort(), []);
+-  const continuous = source.kind === 'pdf' && view === 'original' && layout === 'continuous';
++  const continuous = source.kind === 'pdf' && view === 'original' && layout === 'continuous' && !translated;
+   const openedPage = useMemo(() => {
+     const opened = annotationProps.annotations.find(a => a.id === annotationProps.openAnnotationId);
+     return opened ? source.pages.findIndex(p => p.messageId === opened.messageId && p.versionId === opened.versionId) : -1;
+@@ -310,10 +318,33 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+       if (!bytes) throw new Error('Missing document'); opened = await loadPdfDocument(bytes, controller.signal);
+       if (cancelled) { await opened.loadingTask.destroy(); return; }
+       setPdf(opened); setLoading(false);
++      if (pageTranslation) void (async () => {
++        if (!(await pageTranslation.enabled())) return;
++        const hash = await documentHash(bytes); if (cancelled) return;
++        await pageTranslation.open(hash, bytes, source.pages.length); if (!cancelled) setPtHash(hash);
++      })().catch(() => {});
+     };
+     void load().catch(() => { if (!cancelled) { setLoading(false); setFileError('无法打开本地原文件，仍可在“可批注文本”里阅读已保存的文字。'); } });
+     return () => { cancelled = true; controller.abort(); if (opened) { releasePdfDocument(opened); void opened.loadingTask.destroy().catch(() => {}); } };
+   }, [source.id, source.kind]);
++  const autoTranslate = useMemo(() => shouldAutoTranslate(source.pages), [source.pages]);
++  useEffect(() => {
++    if (!pageTranslation || !ptHash) return;
++    return pageTranslation.onStatus(status => { if (status.hash === ptHash) setPtStatus(status); });
++  }, [ptHash]);
++  useEffect(() => {
++    const auto = background && autoTranslate;
++    if (!pageTranslation || !ptHash || (!auto && !translated)) return;
++    void pageTranslation.setPage(ptHash, pageIndex, auto).catch(() => {});
++  }, [ptHash, pageIndex, background, translated, autoTranslate]);
++  const pageReady = Boolean(ptStatus?.done.includes(pageIndex));
++  useEffect(() => {
++    setPtBytes(null);
++    if (!translated || !ptHash || !pageTranslation || !pageReady) return;
++    let cancelled = false;
++    void pageTranslation.read(ptHash, pageIndex).then(bytes => { if (!cancelled) setPtBytes(bytes); }).catch(() => {});
++    return () => { cancelled = true; };
++  }, [translated, ptHash, pageIndex, pageReady]);
+   useEffect(() => {
+     if (!pdf) return;
+     const controller = new AbortController(); setOutlineLoading(true);
+@@ -380,7 +411,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+   const palette = readerTheme(paper, ink) as CSSProperties;
+   const detached = !continuous && openedPage >= 0 && openedPage !== pageIndex ? annotationProps.annotations.find(annotation => annotation.id === annotationProps.openAnnotationId && annotation.deletedAt === undefined && !annotation.figure) : undefined;
+   return <section ref={rootRef} className="document-reader" role="region" aria-label={t("文档阅读：{0}", [source.name])} data-testid="document-reader" data-reader-focused={focused} data-reader-figure={!!openedFigure && figureDocked} data-figure-layout={figureStacked ? 'stacked' : 'side'} data-reader-dark={colorLuminance(paper) < .25 ? 'true' : 'false'} data-reader-narrow={narrow} data-reader-layout={continuous ? 'continuous' : 'paged'} style={palette}>
+-    <ReaderToolbar figureSelecting={figureSelecting} onToggleFigure={pdf && onFigureAsk ? toggleFigure : undefined} onReturnFromLink={linkHistory.length ? returnFromLink : undefined} contextMode={contextMode} onContextMode={onContextMode} relevantContext={usesRelevantContext(source, contextMode)} onOpenFile={onOpenFile} name={source.name} kind={source.kind} pageCount={source.pages.length} pageIndex={pageIndex} pageInput={pageInput} pageInputRef={pageInputRef} onPageInput={setPageInput} onCommitPage={commitPage} onPage={selectPage} zoom={zoom} onZoom={changeZoom} view={view} onView={switchView} layout={layout} onLayout={switchLayout} appearance={appearance} onAppearance={value => { setCompareOriginal(false); setAppearance(value); }} saved={appearanceSaved && positionSaved} compareOriginal={compareOriginal} onCompareOriginal={() => setCompareOriginal(value => !value)} navigationOpen={navigationOpen} onToggleNavigation={() => setNavigationOpen(value => !value)} focused={focused} onToggleFocus={() => { flush(); onToggleFocus(); }} onClose={() => { flush(); onClose(); }} modelLabel={modelLabel} onOpenModelSettings={onOpenModelSettings} onBackup={onBackup} />
++    <ReaderToolbar figureSelecting={figureSelecting} onToggleFigure={pdf && onFigureAsk ? toggleFigure : undefined} onReturnFromLink={linkHistory.length ? returnFromLink : undefined} contextMode={contextMode} onContextMode={onContextMode} relevantContext={usesRelevantContext(source, contextMode)} onOpenFile={onOpenFile} name={source.name} kind={source.kind} pageCount={source.pages.length} pageIndex={pageIndex} pageInput={pageInput} pageInputRef={pageInputRef} onPageInput={setPageInput} onCommitPage={commitPage} onPage={selectPage} zoom={zoom} onZoom={changeZoom} view={view} onView={switchView} translation={pageTranslation && ptHash ? { active: translated, status: pageStatus(ptStatus, pageIndex), background, onToggle: () => setTranslated(value => !value), onRetry: () => { void pageTranslation.retry(ptHash, pageIndex).catch(() => {}); }, onBackground: value => { setBackground(value); saveBackgroundTranslation(value); } } : undefined} layout={layout} onLayout={switchLayout} appearance={appearance} onAppearance={value => { setCompareOriginal(false); setAppearance(value); }} saved={appearanceSaved && positionSaved} compareOriginal={compareOriginal} onCompareOriginal={() => setCompareOriginal(value => !value)} navigationOpen={navigationOpen} onToggleNavigation={() => setNavigationOpen(value => !value)} focused={focused} onToggleFocus={() => { flush(); onToggleFocus(); }} onClose={() => { flush(); onClose(); }} modelLabel={modelLabel} onOpenModelSettings={onOpenModelSettings} onBackup={onBackup} />
+     {figureSelecting && <div className="figure-selection-hint" role="status">{t('框选整图，随后可画圈提问；按 Esc 或 Ctrl+Alt+A 取消。')}</div>}
+     <div className="document-reader-body">
+       <ReaderNavigation open={navigationOpen} source={source} annotations={annotationProps.annotations} pageIndex={pageIndex} outline={outline} outlineLoading={loading || outlineLoading} outlineError={outlineError || Boolean(fileError)} outlineTruncated={outlineTruncated} onClose={() => setNavigationOpen(false)} onPage={selectPage} onSearch={selectSearch} onClearSearch={clearSearch} onAnnotation={selectAnnotation} />
+@@ -388,12 +419,13 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+         {!hasText && !continuous && <p className="document-reader-warning">{t("这一页没有可提取的文字，可框选图片提问；暂不自动识别文字。")}</p>}
+         {view === 'original' && loading && <div className="document-reader-empty" role="status">{t("正在打开 PDF…")}</div>}
+         {view === 'original' && fileError && <div className="document-reader-empty" role="alert"><p>{t(fileError)}</p><button type="button" onClick={() => switchView('text')}>{t("打开已保存文字")}</button></div>}
+-        {view === 'original' && pdf && (continuous ? <div className="reader-continuous-pages">{source.pages.map((p, index) => {
++        {translated && <div className='page-translation-view'>{ptBytes ? <TranslatedPage bytes={ptBytes} pageNumber={source.pages[pageIndex].pageNumber} availableWidth={availableWidth} zoom={zoom} /> : <div className='document-reader-empty' role='status'>{t(pageStatus(ptStatus, pageIndex) === 'failed' ? '这一页翻译失败' : '正在翻译这一页…')}</div>}</div>}
++        {!translated && view === 'original' && pdf && (continuous ? <div className="reader-continuous-pages">{source.pages.map((p, index) => {
+           const size = pdfPageSize(geometry[index] || geometry[0] || { width: 612, height: 792 }, availableWidth, zoom);
+           const active = nearPages.has(index) || forcedPage === index || openedPage === index || translationPage === index;
+           return <ReaderPageSlot key={p.versionId} index={index} number={p.pageNumber} width={size.width} height={size.height} empty={!p.text.trim()} register={registerSlot}>{active ? renderPage(index) : null}</ReaderPageSlot>;
+         })}</div> : <div key={`${source.id}:${pageIndex}:pdf`}>{renderPage(pageIndex)}</div>)}
+-        {page && view === 'text' && hasText && <article ref={textRef} className="document-page-text" key={`${source.id}:${pageIndex}:text`}><p className="document-text-page-label">{t("第 {0} 页 · 提取文字", [page.pageNumber])}</p><AnnotatedAnswer {...annotationProps} readerStyle={palette} annotations={(annotationsByPage.get(pageIndex) || []).filter(annotation => !annotation.figure)} messageId={page.messageId} version={version(pageIndex)} plainText /></article>}
++        {!translated && page && view === 'text' && hasText && <article ref={textRef} className="document-page-text" key={`${source.id}:${pageIndex}:text`}><p className="document-text-page-label">{t("第 {0} 页 · 提取文字", [page.pageNumber])}</p><AnnotatedAnswer {...annotationProps} readerStyle={palette} annotations={(annotationsByPage.get(pageIndex) || []).filter(annotation => !annotation.figure)} messageId={page.messageId} version={version(pageIndex)} plainText /></article>}
+       </div>
+       {openedFigure && pdf && figureSettings && onFigureAsk && <FigureAnnotationPanel key={openedFigure.id} docked={figureDocked} onDockChange={setFigureDocked} annotation={openedFigure} pdf={pdf} palette={palette} settings={figureSettings} disabled={annotationProps.disabled} onClose={() => annotationProps.onOpen(null)} onLocate={() => { pendingNote.current = openedFigure.id; if (openedPage !== pageIndex) jump(openedPage, true); else locateNoteRef.current(); }} onUpdate={patch => annotationProps.onUpdate(openedFigure.id, patch)} onStrokes={strokes => onFigureStrokes?.(openedFigure.id, strokes)} onAsk={(image, profileId) => onFigureAsk(openedFigure.id, image, profileId)} onStop={() => annotationProps.onStop(openedFigure.id)} onReask={action => annotationProps.onReask(openedFigure.id, action)} onDelete={() => annotationProps.onDelete(openedFigure.id)} onReferenceToChat={annotationProps.onReferenceToChat ? () => annotationProps.onReferenceToChat!(openedFigure.id) : undefined} onSettings={onOpenModelSettings} />}
+     </div>
+diff --git a/outputs/client/src/components/PageTranslationSwitch.tsx b/outputs/client/src/components/PageTranslationSwitch.tsx
+new file mode 100644
+index 0000000..815fe25
+--- /dev/null
++++ b/outputs/client/src/components/PageTranslationSwitch.tsx
+@@ -0,0 +1,30 @@
++import { t } from '../i18n/locale';
++import { useLocale } from '../i18n/react';
++import type { PageState } from '../domain/page-translation';
++
++// Local patch: 原文｜譯文 switch for rolling page translation. Kept free of stylesheet
++// imports so it renders in tests; styles live in styles.css.
++export interface PageTranslationControls {
++  active: boolean; status: PageState; background: boolean;
++  onToggle: () => void; onRetry: () => void; onBackground: (value: boolean) => void;
++}
++
++const NOTES: Partial<Record<PageState, string>> = {
++  running: '正在翻译这一页…', queued: '排队翻译中…', failed: '这一页翻译失败', stopped: '已暂停自动翻译（翻译程序多次结束）',
++};
++
++export function PageTranslationSwitch({ translation }: { translation: PageTranslationControls }) {
++  useLocale();
++  const { active, status } = translation;
++  const note = NOTES[status];
++  const showNote = note && (active || status === 'running' || status === 'stopped');
++  return <div className="page-translation-switch" data-testid="page-translation-switch">
++    <div className="document-view-switch" role="group" aria-label={t('原文与译文')}>
++      <button type="button" aria-pressed={!active} onClick={() => { if (active) translation.onToggle(); }}>{t('原文')}</button>
++      <button type="button" aria-pressed={active} onClick={() => { if (!active) translation.onToggle(); }}>{t('译文')}</button>
++    </div>
++    {showNote && <span className="page-translation-note" role="status">{t(note)}</span>}
++    {status === 'failed' && <button type="button" className="profile-text-button" onClick={translation.onRetry}>{t('重试')}</button>}
++    <label className="page-translation-background" title={t('背景预先翻译')}><input type="checkbox" checked={translation.background} onChange={event => translation.onBackground(event.target.checked)} />{t('背景预先翻译')}</label>
++  </div>;
++}
+diff --git a/outputs/client/src/components/ReaderToolbar.tsx b/outputs/client/src/components/ReaderToolbar.tsx
+index 8117d34..2c80074 100644
+--- a/outputs/client/src/components/ReaderToolbar.tsx
++++ b/outputs/client/src/components/ReaderToolbar.tsx
+@@ -8,6 +8,7 @@ import { LanguageSelector } from './LanguageSelector';
+ import { ReaderAppearancePanel } from './ReaderAppearancePanel';
+ import type { DocumentContextMode } from '../domain/document-context';
+ import { TranslationButton } from './Translation';
++import { PageTranslationSwitch, type PageTranslationControls } from './PageTranslationSwitch';
+ import { isEbookKind, type DocumentKind } from '../domain/types';
+ import type { EbookTypography } from '../domain/ebook';
+ 
+@@ -24,6 +25,7 @@ interface Props {
+   navigationOpen: boolean; onToggleNavigation: () => void; focused: boolean; onToggleFocus: () => void; onClose: () => void;
+   modelLabel?: string; onOpenModelSettings?: () => void; onBackup?: () => void; onOpenFile?: () => void;
+   contextMode: DocumentContextMode; onContextMode: (value: DocumentContextMode) => void; relevantContext: boolean;
++  translation?: PageTranslationControls;
+ }
+ 
+ export function ReaderToolbar(props: Props) {
+@@ -70,6 +72,7 @@ export function ReaderToolbar(props: Props) {
+       {(ebook || props.kind === 'pdf' && props.view === 'original') && <div className="document-zoom-controls reader-toolbar-zoom">{zoomControls}</div>}
+       {ebook && typography && onTypography && <button ref={typographyTrigger} type="button" className="document-tool-button reader-typography-trigger" aria-label={t('电子书排版')} title={t('电子书排版')} aria-expanded={panel === 'typography'} aria-controls={typographyId} onClick={() => setPanel(value => value === 'typography' ? null : 'typography')}><span aria-hidden="true" className="reader-typography-icon">Aa</span><span className="reader-typography-label">{t('排版')}</span></button>}
+       <TranslationButton />
++      {props.translation && <PageTranslationSwitch translation={props.translation} />}
+       {props.kind === 'pdf' && props.view === 'original' && props.onToggleFigure && <button type="button" className="reader-figure-button" aria-pressed={props.figureSelecting} aria-label={t(props.figureSelecting ? '取消框选图片' : '框选图片提问')} aria-keyshortcuts="Control+Alt+A" title={`${t(props.figureSelecting ? '取消框选图片' : '框选整图，再圈出疑问')} · Ctrl+Alt+A`} onClick={props.onToggleFigure}><Crop size={15} /><span>{t(props.figureSelecting ? '取消框选' : '框选图片')}</span></button>}
+       <button ref={settingsTrigger} type="button" className="document-icon-button" aria-label={t("阅读设置")} title={t("阅读模式、配色与更多")} aria-controls={settingsId} aria-expanded={panel === 'reading'} onClick={() => setPanel(value => value === 'reading' ? null : 'reading')}><SlidersHorizontal size={18} /></button>
+       <button type="button" className="document-icon-button" aria-label={props.focused ? t("显示聊天") : t("专注阅读")} title={props.focused ? t("显示聊天") : t("专注阅读")} onClick={props.onToggleFocus}>{props.focused ? <Columns2 size={18} /> : <Maximize2 size={18} />}</button>
+diff --git a/outputs/client/src/components/TranslatedPage.tsx b/outputs/client/src/components/TranslatedPage.tsx
+new file mode 100644
+index 0000000..039233a
+--- /dev/null
++++ b/outputs/client/src/components/TranslatedPage.tsx
+@@ -0,0 +1,37 @@
++import { useEffect, useRef, useState } from 'react';
++import type { PDFDocumentProxy } from 'pdfjs-dist';
++import { loadPdfDocument } from '../adapters/documents';
++import { t } from '../i18n/locale';
++
++// Local patch: one page of a pdf2zh batch file (same page numbers as the original).
++// Read-only: no annotations, figure selection or quick translation are attached.
++export function TranslatedPage({ bytes, pageNumber, availableWidth, zoom }: { bytes: Uint8Array; pageNumber: number; availableWidth: number; zoom: number }) {
++  const canvasRef = useRef<HTMLCanvasElement>(null);
++  const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
++  const [error, setError] = useState(false);
++  useEffect(() => {
++    const controller = new AbortController();
++    let opened: PDFDocumentProxy | undefined;
++    setPdf(null); setError(false);
++    void loadPdfDocument(bytes, controller.signal).then(document => { opened = document; if (controller.signal.aborted) void document.loadingTask.destroy(); else setPdf(document); }).catch(() => { if (!controller.signal.aborted) setError(true); });
++    return () => { controller.abort(); if (opened) void opened.loadingTask.destroy().catch(() => {}); };
++  }, [bytes]);
++  useEffect(() => {
++    const canvas = canvasRef.current;
++    if (!pdf || !canvas) return;
++    let cancelled = false, task: { cancel: () => void; promise: Promise<unknown> } | undefined;
++    void pdf.getPage(pageNumber).then(page => {
++      if (cancelled) return;
++      const base = page.getViewport({ scale: 1 });
++      const width = Math.max(200, availableWidth * zoom), density = window.devicePixelRatio || 1;
++      const viewport = page.getViewport({ scale: width / base.width * density });
++      canvas.width = Math.floor(viewport.width); canvas.height = Math.floor(viewport.height);
++      canvas.style.width = `${Math.floor(viewport.width / density)}px`; canvas.style.height = `${Math.floor(viewport.height / density)}px`;
++      task = page.render({ canvas, canvasContext: canvas.getContext('2d')!, viewport });
++      return task.promise;
++    }).catch(() => { if (!cancelled) setError(true); });
++    return () => { cancelled = true; task?.cancel(); };
++  }, [pdf, pageNumber, availableWidth, zoom]);
++  if (error) return <div className="document-reader-empty" role="alert">{t('这一页翻译失败')}</div>;
++  return <div className="document-page-stage translated-page" data-testid="translated-page"><canvas ref={canvasRef} aria-label={t('译文')} /></div>;
++}
+diff --git a/outputs/client/src/domain/page-translation.ts b/outputs/client/src/domain/page-translation.ts
+new file mode 100644
+index 0000000..e4977fb
+--- /dev/null
++++ b/outputs/client/src/domain/page-translation.ts
+@@ -0,0 +1,39 @@
++// Local patch: rolling page translation (renderer side). The desktop main process runs
++// pdf2zh; the reader only identifies the document by hash and reports the current page.
++
++export interface PageTranslationStatus { hash: string; done: number[]; running: number[]; failed: number[]; stopped: boolean }
++export type PageState = 'done' | 'running' | 'queued' | 'failed' | 'stopped';
++type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem'>;
++
++const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
++const LETTER = /\p{L}/gu;
++const BACKGROUND_KEY = 'page-translation-background';
++
++/** False when more than half of the document's letters are CJK (already readable). */
++export function shouldAutoTranslate(pages: readonly { text: string }[]): boolean {
++  let cjk = 0, letters = 0;
++  for (const page of pages) { cjk += page.text.match(CJK)?.length || 0; letters += page.text.match(LETTER)?.length || 0; }
++  return letters === 0 || cjk * 2 <= letters;
++}
++
++export async function documentHash(bytes: Uint8Array): Promise<string> {
++  const digest = await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>);
++  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
++}
++
++export function pageStatus(status: PageTranslationStatus | null, page: number): PageState {
++  if (status?.done.includes(page)) return 'done';
++  if (status?.running.includes(page)) return 'running';
++  if (status?.failed.includes(page)) return 'failed';
++  return status?.stopped ? 'stopped' : 'queued';
++}
++
++const defaultStorage = (): Storage | undefined => { try { return globalThis.localStorage; } catch { return undefined; } };
++
++export function loadBackgroundTranslation(storage: Storage | undefined = defaultStorage()): boolean {
++  try { return storage?.getItem(BACKGROUND_KEY) !== 'false'; } catch { return true; }
++}
++
++export function saveBackgroundTranslation(value: boolean, storage: Storage | undefined = defaultStorage()): void {
++  try { storage?.setItem(BACKGROUND_KEY, String(value)); } catch { /* Preference only. */ }
++}
+diff --git a/outputs/client/src/i18n/messages.ts b/outputs/client/src/i18n/messages.ts
+index daa0bdd..fb9d2c4 100644
+--- a/outputs/client/src/i18n/messages.ts
++++ b/outputs/client/src/i18n/messages.ts
+@@ -196,6 +196,15 @@ export const english: Record<string, string> = {
+   "翻译提示词": "Translation prompt",
+   "恢复默认提示词": "Restore default prompt",
+   "提示词模板": "Prompt template",
++  "原文与译文": "Original and translation",
++  "原文": "Original",
++  "译文": "Translation",
++  "正在翻译这一页…": "Translating this page…",
++  "排队翻译中…": "Queued for translation…",
++  "这一页翻译失败": "This page failed to translate",
++  "重试": "Retry",
++  "背景预先翻译": "Translate ahead in the background",
++  "已暂停自动翻译（翻译程序多次结束）": "Auto-translation paused (the translator stopped repeatedly)",
+   "自定义（已修改）": "Custom (edited)",
+   "学术论文（默认）": "Academic paper (default)",
+   "硬件／固件规格书": "Hardware / firmware spec",
+diff --git a/outputs/client/src/i18n/traditional.ts b/outputs/client/src/i18n/traditional.ts
+index f9e5e43..ecf27b0 100644
+--- a/outputs/client/src/i18n/traditional.ts
++++ b/outputs/client/src/i18n/traditional.ts
+@@ -196,6 +196,15 @@ export const traditional: Record<string, string> = {
+   "翻译提示词": "翻譯提示詞",
+   "恢复默认提示词": "恢復預設提示詞",
+   "提示词模板": "提示詞範本",
++  "原文与译文": "原文與譯文",
++  "原文": "原文",
++  "译文": "譯文",
++  "正在翻译这一页…": "正在翻譯這一頁…",
++  "排队翻译中…": "排隊翻譯中…",
++  "这一页翻译失败": "這一頁翻譯失敗",
++  "重试": "重試",
++  "背景预先翻译": "背景預先翻譯",
++  "已暂停自动翻译（翻译程序多次结束）": "已暫停自動翻譯（翻譯程式多次結束）",
+   "自定义（已修改）": "自訂（已修改）",
+   "学术论文（默认）": "學術論文（預設）",
+   "硬件／固件规格书": "硬體／韌體規格書",
+diff --git a/outputs/client/src/styles.css b/outputs/client/src/styles.css
+index 88ad7e7..5ceb05a 100644
+--- a/outputs/client/src/styles.css
++++ b/outputs/client/src/styles.css
+@@ -452,3 +452,11 @@ body.pane-resizing iframe, body.pane-resizing canvas { pointer-events: none; }
+ .split-menu-item > small { margin-inline-start: auto; color: var(--ls-muted); font-size: 10px; }
+ .split-menu-check { display: inline-flex; width: 14px; color: var(--ls-accent); }
+ .split-menu-hint { margin: 6px 8px 4px; padding-top: 7px; border-top: 1px solid var(--ls-border); font-size: 10px; color: var(--ls-muted); line-height: 1.6; }
++
++/* Local patch: rolling page translation (原文｜譯文). */
++.page-translation-switch { display: flex; align-items: center; gap: 6px; flex: none; }
++.page-translation-switch .document-view-switch button { padding: 3px 10px; }
++.page-translation-note { font-size: 12px; opacity: .75; white-space: nowrap; }
++.page-translation-background { display: flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; cursor: pointer; }
++.page-translation-view { display: flex; justify-content: center; padding: 16px 0; }
++.translated-page canvas { display: block; background: #fff; box-shadow: 0 1px 4px rgb(0 0 0 / .18); }
+diff --git a/outputs/client/tests/page-translation-reader.test.ts b/outputs/client/tests/page-translation-reader.test.ts
+new file mode 100644
+index 0000000..4daea1c
+--- /dev/null
++++ b/outputs/client/tests/page-translation-reader.test.ts
+@@ -0,0 +1,61 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { createElement } from 'react';
++import { renderToStaticMarkup } from 'react-dom/server';
++import { shouldAutoTranslate, documentHash, pageStatus, loadBackgroundTranslation, saveBackgroundTranslation } from '../src/domain/page-translation';
++import { PageTranslationSwitch } from '../src/components/PageTranslationSwitch';
++
++test('mostly Chinese documents are not translated automatically', () => {
++  assert.equal(shouldAutoTranslate([{ text: '這是一份中文文件，內容全部都是中文。' }, { text: '第二頁也是中文。' }]), false);
++  assert.equal(shouldAutoTranslate([{ text: 'Attention is all you need. The Transformer (變壓器) model.' }]), true);
++  assert.equal(shouldAutoTranslate([{ text: '' }]), true);
++});
++
++test('documents are identified by the SHA-256 of their bytes', async () => {
++  assert.equal(await documentHash(new TextEncoder().encode('abc')), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
++});
++
++test('page status follows the controller status', () => {
++  const status = { hash: 'x', done: [0, 1], running: [2], failed: [4], stopped: false };
++  assert.equal(pageStatus(status, 1), 'done');
++  assert.equal(pageStatus(status, 2), 'running');
++  assert.equal(pageStatus(status, 4), 'failed');
++  assert.equal(pageStatus(status, 3), 'queued');
++  assert.equal(pageStatus({ ...status, stopped: true }, 3), 'stopped');
++  assert.equal(pageStatus(null, 3), 'queued');
++});
++
++test('background translation is on by default and the choice is remembered', () => {
++  const values = new Map<string, string>();
++  const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); } };
++  assert.equal(loadBackgroundTranslation(storage), true);
++  saveBackgroundTranslation(false, storage);
++  assert.equal(loadBackgroundTranslation(storage), false);
++  assert.equal(loadBackgroundTranslation(undefined), true);
++});
++
++function render(translation: any) { return renderToStaticMarkup(createElement(PageTranslationSwitch, { translation })); }
++const noop = () => {};
++
++test('the original | translation switch shows which side is active', () => {
++  const off = render({ active: false, status: 'running', background: true, onToggle: noop, onRetry: noop, onBackground: noop });
++  assert.match(off, /data-testid="page-translation-switch"/);
++  assert.match(off, /aria-pressed="true"[^>]*>原文</);
++  assert.match(off, /aria-pressed="false"[^>]*>譯文</);
++  const on = render({ active: true, status: 'done', background: true, onToggle: noop, onRetry: noop, onBackground: noop });
++  assert.match(on, /aria-pressed="true"[^>]*>譯文</);
++});
++
++test('the switch shows the page state and offers a retry only for failed pages', () => {
++  assert.match(render({ active: true, status: 'running', background: true, onToggle: noop, onRetry: noop, onBackground: noop }), /正在翻譯這一頁…/);
++  assert.match(render({ active: true, status: 'queued', background: true, onToggle: noop, onRetry: noop, onBackground: noop }), /排隊翻譯中…/);
++  const failed = render({ active: true, status: 'failed', background: true, onToggle: noop, onRetry: noop, onBackground: noop });
++  assert.match(failed, /這一頁翻譯失敗/); assert.match(failed, />重試</);
++  assert.doesNotMatch(render({ active: true, status: 'done', background: true, onToggle: noop, onRetry: noop, onBackground: noop }), />重試</);
++  assert.match(render({ active: false, status: 'stopped', background: true, onToggle: noop, onRetry: noop, onBackground: noop }), /已暫停自動翻譯/);
++});
++
++test('the background switch reflects the saved choice', () => {
++  assert.match(render({ active: false, status: 'queued', background: true, onToggle: noop, onRetry: noop, onBackground: noop }), /type="checkbox"[^>]*checked/);
++  assert.doesNotMatch(render({ active: false, status: 'queued', background: false, onToggle: noop, onRetry: noop, onBackground: noop }), /type="checkbox"[^>]*checked/);
++});
+-- 
+2.56.0.windows.4
+

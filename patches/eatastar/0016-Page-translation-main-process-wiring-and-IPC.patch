@@ -1,0 +1,375 @@
+From a174271cf9eb76fc3e58fc85cc0a8b0adb2b761d Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 11:02:39 +0800
+Subject: [PATCH] Page translation: main-process wiring and IPC
+
+The server reports how many model answers are streaming so background
+translation waits; the bridge validates hashes and page indexes before they
+reach the controller; the preload exposes pageTranslation; packaging ships
+the new modules. Without config/pdf2zh.json nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/desktop-bridge.cjs     | 35 ++++++-
+ outputs/client/desktop/main.cjs               | 37 +++++++-
+ outputs/client/desktop/preload.cjs            | 13 +++
+ outputs/client/scripts/build-desktop.mjs      |  4 +-
+ outputs/client/server/app.mjs                 |  7 +-
+ outputs/client/tests/desktop-startup.test.ts  |  4 +
+ .../tests/page-translation-bridge.test.ts     | 92 +++++++++++++++++++
+ 7 files changed, 186 insertions(+), 6 deletions(-)
+ create mode 100644 outputs/client/tests/page-translation-bridge.test.ts
+
+diff --git a/outputs/client/desktop/desktop-bridge.cjs b/outputs/client/desktop/desktop-bridge.cjs
+index 9754e99..93b6d56 100644
+--- a/outputs/client/desktop/desktop-bridge.cjs
++++ b/outputs/client/desktop/desktop-bridge.cjs
+@@ -1,6 +1,12 @@
+ const { randomUUID } = require('node:crypto');
+ 
+-function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, timeoutMs = 15000, onLocale = () => {}, log = () => {} }) {
++// Local patch: rolling page translation. The page may send only a document hash and page
++// indexes; paths and worker arguments stay in the main process.
++const PAGE_TRANSLATION_HASH = /^[a-f0-9]{64}$/;
++const PAGE_TRANSLATION_MAX_BYTES = 150 * 1024 * 1024;
++const PAGE_TRANSLATION_CHANNELS = ['open', 'page', 'retry', 'read'];
++
++function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, pageTranslation = null, timeoutMs = 15000, onLocale = () => {}, log = () => {} }) {
+   let ready = false;
+   let pending;
+   // Local patch: record why a close-time save was not confirmed (lifecycle codes only, no content).
+@@ -30,7 +36,32 @@ function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, timeo
+     if (!trusted(event)) throw new Error('此页面无法访问本机备份。');
+     return backupStore[action](value);
+   });
++  const pageCounts = new Map();
++  const pageRequest = (event, value) => {
++    if (!trusted(event)) throw new Error('此页面无法使用页面翻译。');
++    const hash = value?.hash, page = value?.page, count = pageCounts.get(hash);
++    if (typeof hash !== 'string' || !PAGE_TRANSLATION_HASH.test(hash) || count === undefined || !Number.isInteger(page) || page < 0 || page >= count) throw new Error('页面翻译请求不正确。');
++    return { hash, page };
++  };
++  ipcMain.handle('learn:pt-enabled', event => trusted(event) && Boolean(pageTranslation));
++  if (pageTranslation) {
++    ipcMain.handle('learn:pt-open', async (event, value) => {
++      if (!trusted(event)) throw new Error('此页面无法使用页面翻译。');
++      const { hash, bytes, pageCount } = value || {};
++      if (typeof hash !== 'string' || !PAGE_TRANSLATION_HASH.test(hash) || !(bytes instanceof Uint8Array) || bytes.length > PAGE_TRANSLATION_MAX_BYTES || !Number.isInteger(pageCount) || pageCount < 1 || pageCount > 5000) throw new Error('页面翻译请求不正确。');
++      await pageTranslation.open(hash, bytes, pageCount);
++      pageCounts.set(hash, pageCount);
++    });
++    ipcMain.handle('learn:pt-page', (event, value) => {
++      const { hash, page } = pageRequest(event, value);
++      if (typeof value.auto !== 'boolean') throw new Error('页面翻译请求不正确。');
++      pageTranslation.setPage(hash, page, { auto: value.auto });
++    });
++    ipcMain.handle('learn:pt-retry', (event, value) => { const { hash, page } = pageRequest(event, value); pageTranslation.retry(hash, page); });
++    ipcMain.handle('learn:pt-read', (event, value) => { const { hash, page } = pageRequest(event, value); return pageTranslation.read(hash, page); });
++  }
+   return {
++    sendPageTranslationStatus(status) { window.webContents.send('learn:pt-status', status); },
+     waitForSave() {
+       if (!ready) { log('close-save', { reason: 'renderer-not-ready' }); return Promise.resolve(false); }
+       if (pending) return pending.promise;
+@@ -47,6 +78,8 @@ function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, timeo
+       ipcMain.removeListener('learn:ready', onReady); ipcMain.removeListener('learn:not-ready', onNotReady); ipcMain.removeListener('learn:close-result', onResult);
+       ipcMain.removeListener('learn:locale', onLanguage);
+       for (const action of backupActions) ipcMain.removeHandler(`learn:backups-${action}`);
++      ipcMain.removeHandler('learn:pt-enabled');
++      if (pageTranslation) for (const channel of PAGE_TRANSLATION_CHANNELS) ipcMain.removeHandler(`learn:pt-${channel}`);
+       void backupStore.abort?.();
+     },
+   };
+diff --git a/outputs/client/desktop/main.cjs b/outputs/client/desktop/main.cjs
+index b81e95c..ebf4713 100644
+--- a/outputs/client/desktop/main.cjs
++++ b/outputs/client/desktop/main.cjs
+@@ -1,6 +1,8 @@
+ const { app, BrowserWindow, Menu, dialog, session, shell, safeStorage, ipcMain } = require('electron');
+ const { join, resolve, dirname } = require('node:path');
+-const { startLocalOllama } = require('./local-ollama.cjs');
++const { startLocalOllama, findConfig, loadConfig } = require('./local-ollama.cjs');
++const { createPageTranslation, createWorkerProcess, loadPdf2zhConfig } = require('./page-translation.cjs');
++const { createPageTranslationStore } = require('./page-translation-store.cjs');
+ const { randomBytes } = require('node:crypto');
+ const { once } = require('node:events');
+ const { mkdir, readFile, writeFile } = require('node:fs/promises');
+@@ -37,6 +39,9 @@ let focusRequested = false;
+ let failureReported = false;
+ let desktopBridge;
+ let closeGuard;
++// Local patch: rolling page translation (only with config/pdf2zh.json).
++let pageTranslation = null;
++let activeModelRequests = 0;
+ // Local patch: the native menu and exit dialog used to stay Simplified Chinese until the page
+ // reported its language over IPC; if that message was missed, the dialog ignored the UI
+ // language. Start from this build's default (zh-TW) and the last language the page reported.
+@@ -107,6 +112,7 @@ async function refreshCodeCache() {
+ }
+ async function shutdown() {
+   desktopSession?.flushStorageData();
++  await pageTranslation?.dispose().catch(() => {});
+   // Local patch: stop the Ollama server only if this reader started it.
+   await localOllama?.then(controller => controller.stop()).catch(() => {});
+   if (server?.listening) {
+@@ -133,6 +139,29 @@ async function failStartup(error) {
+   app.exit(1);
+ }
+ 
++function createLocalPageTranslation() {
++  try {
++    const startDir = dirname(process.execPath);
++    const config = loadPdf2zhConfig(startDir);
++    if (!config) return null;
++    const ollamaPath = findConfig(startDir);
++    const ollama = ollamaPath ? loadConfig(ollamaPath) : null;
++    const env = { ...process.env, ...(ollama ? { ...ollama.env, OLLAMA_HOST: ollama.host } : {}) };
++    startupLog.write('page-translation-enabled');
++    return createPageTranslation({
++      store: createPageTranslationStore({ directory: join(profile, 'PageTranslations'), limitBytes: config.cacheLimitBytes }),
++      startWorker: () => createWorkerProcess(config, { env }),
++      isBusy: () => activeModelRequests > 0,
++      isVisible: () => Boolean(window && !window.isDestroyed() && window.isVisible() && !window.isMinimized()),
++      onStatus: status => desktopBridge?.sendPageTranslationStatus(status),
++      log: (event, data) => startupLog.write(event, data),
++    });
++  } catch (error) {
++    startupLog.write('page-translation-config-invalid', { code: errorCode(error) });
++    return null;
++  }
++}
++
+ if (!ownsLock) {
+   startupLog.write('existing-instance-notified');
+   app.quit();
+@@ -163,10 +192,12 @@ if (!ownsLock) {
+     desktopSession = session.defaultSession;
+     const requestLog = createRequestLog(profile);
+     const token = randomBytes(32).toString('hex');
++    if (!smoke) pageTranslation = createLocalPageTranslation();
+     server = createAppServer({
+       env: { AI_BASE_URL: 'https://api.deepseek.com', AI_MODEL: 'deepseek-flash' },
+       distDir: join(__dirname, 'dist'), accessToken: token, allowDevOrigins: false, timeoutMs: 300000,
+       fetch: createModelFetch(desktopSession), transport: 'system-proxy', onRequestLog: record => requestLog.write(record),
++      onModelActivity: count => { activeModelRequests = count; if (count === 0) pageTranslation?.kick(); },
+       profileStore: createProfileStore({ filePath: join(profile, 'model-profiles.json'), safeStorage }),
+     });
+     server.listen(smoke ? interactiveSmoke ? 4338 : 0 : 4327, '127.0.0.1');
+@@ -191,7 +222,7 @@ if (!ownsLock) {
+       backgroundColor: '#fff8e7', show: !smoke || (interactiveSmoke && !hiddenSmoke), autoHideMenuBar: true, icon: join(__dirname, 'icon.png'),
+       webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true, allowRunningInsecureContent: false, spellcheck: false, devTools: !packaged },
+     });
+-    desktopBridge = installDesktopBridge({ ipcMain, window, isLocalPage, backupStore: createBackupStore({ directory: join(profile, 'Backups'), version: app.getVersion() }), onLocale: reportLocale, log: (phase, details) => startupLog.write(phase, details) });
++    desktopBridge = installDesktopBridge({ ipcMain, window, isLocalPage, backupStore: createBackupStore({ directory: join(profile, 'Backups'), version: app.getVersion() }), pageTranslation, onLocale: reportLocale, log: (phase, details) => startupLog.write(phase, details) });
+     closeGuard = createCloseGuard({
+       save: async () => { const saved = await desktopBridge.waitForSave(); report.exitSaveAcknowledged = saved; if (smoke && !saved) report.passed = false; return saved; }, shutdown,
+       quit: () => { quitting = true; if (smoke) void saveSmokeReport().finally(() => app.quit()); else app.quit(); },
+@@ -202,6 +233,8 @@ if (!ownsLock) {
+         return ['retry', 'cancel', 'leave'][response];
+       },
+     });
++    window.on('restore', () => pageTranslation?.kick());
++    window.on('show', () => pageTranslation?.kick());
+     window.on('close', event => { if (!quitting) { event.preventDefault(); void closeGuard.request(); } });
+     startupLog.write('window-created');
+     if (focusRequested && (!smoke || interactiveSmoke)) window.focus();
+diff --git a/outputs/client/desktop/preload.cjs b/outputs/client/desktop/preload.cjs
+index 8c2b59f..377b3c9 100644
+--- a/outputs/client/desktop/preload.cjs
++++ b/outputs/client/desktop/preload.cjs
+@@ -25,4 +25,17 @@ contextBridge.exposeInMainWorld('learnSomething', {
+     abort: id => ipcRenderer.invoke('learn:backups-abort', id),
+     upgradeNeeded: () => ipcRenderer.invoke('learn:backups-upgradeNeeded'),
+   },
++  // Local patch: rolling page translation (main process decides whether it is enabled).
++  pageTranslation: {
++    enabled: () => ipcRenderer.invoke('learn:pt-enabled'),
++    open: (hash, bytes, pageCount) => ipcRenderer.invoke('learn:pt-open', { hash, bytes, pageCount }),
++    setPage: (hash, page, auto) => ipcRenderer.invoke('learn:pt-page', { hash, page, auto }),
++    retry: (hash, page) => ipcRenderer.invoke('learn:pt-retry', { hash, page }),
++    read: (hash, page) => ipcRenderer.invoke('learn:pt-read', { hash, page }),
++    onStatus(handler) {
++      const listener = (_event, status) => handler(status);
++      ipcRenderer.on('learn:pt-status', listener);
++      return () => ipcRenderer.removeListener('learn:pt-status', listener);
++    },
++  },
+ });
+diff --git a/outputs/client/scripts/build-desktop.mjs b/outputs/client/scripts/build-desktop.mjs
+index 24615e1..0689a04 100644
+--- a/outputs/client/scripts/build-desktop.mjs
++++ b/outputs/client/scripts/build-desktop.mjs
+@@ -47,7 +47,7 @@ await copyFile(resolve(root, 'desktop/profile-store.cjs'), resolve(stage, 'profi
+ await copyFile(resolve(root, 'desktop/model-network.cjs'), resolve(stage, 'model-network.cjs'));
+ await copyFile(resolve(root, 'desktop/request-log.cjs'), resolve(stage, 'request-log.cjs'));
+ await copyFile(resolve(root, 'desktop/local-ollama.cjs'), resolve(stage, 'local-ollama.cjs'));
+-for (const name of ['preload.cjs', 'desktop-bridge.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs']) await copyFile(resolve(root, 'desktop', name), resolve(stage, name));
++for (const name of ['preload.cjs', 'desktop-bridge.cjs', 'page-translation.cjs', 'page-translation-store.cjs', 'page-translation-schedule.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs']) await copyFile(resolve(root, 'desktop', name), resolve(stage, name));
+ await copyFile(resolve(root, 'desktop/icon.png'), resolve(stage, 'icon.png'));
+ // Include actual installed license texts, while keeping source, credentials,
+ // package-manager links and personal runtime data out of the desktop payload.
+@@ -133,7 +133,7 @@ async function packageWindows() {
+       directories: { app: stage, output },
+       electronVersion,
+       electronDist: dirname(require('electron')),
+-      files: ['main.cjs', 'startup.cjs', 'profile-store.cjs', 'model-network.cjs', 'request-log.cjs', 'local-ollama.cjs', 'preload.cjs', 'desktop-bridge.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs', 'server.cjs', 'icon.png', 'licenses/**/*', 'dist/**/*', 'package.json'],
++      files: ['main.cjs', 'startup.cjs', 'profile-store.cjs', 'model-network.cjs', 'request-log.cjs', 'local-ollama.cjs', 'page-translation.cjs', 'page-translation-store.cjs', 'page-translation-schedule.cjs', 'preload.cjs', 'desktop-bridge.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs', 'server.cjs', 'icon.png', 'licenses/**/*', 'dist/**/*', 'package.json'],
+       extraFiles: [
+         { from: resolve(root, '../../LICENSE'), to: 'LICENSE' },
+         { from: resolve(stage, 'THIRD-PARTY-NOTICES.txt'), to: 'THIRD-PARTY-NOTICES.txt' },
+diff --git a/outputs/client/server/app.mjs b/outputs/client/server/app.mjs
+index 3c323ec..48f53b0 100644
+--- a/outputs/client/server/app.mjs
++++ b/outputs/client/server/app.mjs
+@@ -129,8 +129,11 @@ async function serveFile(req, res, pathname, distDir) {
+ }
+ 
+ /** Keys are held by the private profile manager; public responses contain metadata only. */
+-export function createAppServer({ env = process.env, distDir = resolve('dist'), fetch: customFetch, demoDuration = 1000, timeoutMs = 120000, accessToken = '', allowDevOrigins = true, profileStore, transport = 'node', onRequestLog } = {}) {
++export function createAppServer({ env = process.env, distDir = resolve('dist'), fetch: customFetch, demoDuration = 1000, timeoutMs = 120000, accessToken = '', allowDevOrigins = true, profileStore, transport = 'node', onRequestLog, onModelActivity } = {}) {
+   const expectedAccessToken = Buffer.from(accessToken);
++  // Local patch: the desktop pauses background page translation while an answer streams.
++  let modelActivity = 0;
++  const reportActivity = delta => { modelActivity += delta; if (typeof onModelActivity === 'function') { try { onModelActivity(modelActivity); } catch { /* Must not affect the response. */ } } };
+   const profiles = createProfileManager({ store: profileStore, initialSettings: {
+     mode: 'demo',
+     apiFormat: 'openai-chat',
+@@ -199,6 +202,7 @@ export function createAppServer({ env = process.env, distDir = resolve('dist'),
+           return response;
+         };
+         const controller = new AbortController();
++        reportActivity(1);
+         let timedOut = false;
+         const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+         const disconnected = () => controller.abort();
+@@ -266,6 +270,7 @@ export function createAppServer({ env = process.env, distDir = resolve('dist'),
+         } catch (error) {
+           fail(error);
+         } finally {
++          reportActivity(-1);
+           clearTimeout(timeout);
+           res.off('close', disconnected);
+           if (!res.writableEnded) res.end();
+diff --git a/outputs/client/tests/desktop-startup.test.ts b/outputs/client/tests/desktop-startup.test.ts
+index 3def20e..4dd2c17 100644
+--- a/outputs/client/tests/desktop-startup.test.ts
++++ b/outputs/client/tests/desktop-startup.test.ts
+@@ -154,6 +154,8 @@ function mainHarness(options: HarnessOptions = {}) {
+       if (id === './model-network.cjs') return require('../desktop/model-network.cjs');
+       if (id === './request-log.cjs') return { createRequestLog: () => ({ write() {} }) };
+       if (id === './local-ollama.cjs') return { startLocalOllama: async () => ({ started: false, stop() {} }) };
++      if (id === './page-translation.cjs') return { loadPdf2zhConfig: () => null, createPageTranslation() { throw new Error('not configured'); }, createWorkerProcess() { throw new Error('not configured'); } };
++      if (id === './page-translation-store.cjs') return { createPageTranslationStore() { throw new Error('not configured'); } };
+       if (id === './backup-store.cjs') return { createBackupStore: () => ({ list: async () => [], read: async () => '', write: async () => ({}) }) };
+       if (id === './desktop-bridge.cjs') return require('../desktop/desktop-bridge.cjs');
+       if (id === './package.json') return { buildId: 'test-build' };
+@@ -251,6 +253,8 @@ test('the actual desktop entry wires model calls to the system-proxy session', a
+   assert.equal(await response.text(), 'model-response');
+   assert.ok(app.trace.indexOf('session.proxy-reloaded') < app.trace.indexOf('session.model-fetch'));
+   assert.equal(typeof app.serverOptions.onRequestLog, 'function');
++  assert.equal(typeof app.serverOptions.onModelActivity, 'function'); // pauses background page translation
++  app.serverOptions.onModelActivity(0); // no controller without config/pdf2zh.json: must not throw
+   app.page.resolve(); await app.settle();
+ });
+ 
+diff --git a/outputs/client/tests/page-translation-bridge.test.ts b/outputs/client/tests/page-translation-bridge.test.ts
+new file mode 100644
+index 0000000..2545634
+--- /dev/null
++++ b/outputs/client/tests/page-translation-bridge.test.ts
+@@ -0,0 +1,92 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { EventEmitter, once } from 'node:events';
++import type { AddressInfo } from 'node:net';
++import type { Server } from 'node:http';
++import { createRequire } from 'node:module';
++// @ts-expect-error Native server module, tested through its HTTP boundary.
++import { createAppServer } from '../server/app.mjs';
++
++const { installDesktopBridge } = createRequire(import.meta.url)('../desktop/desktop-bridge.cjs');
++const HASH = 'c'.repeat(64);
++
++function harness(pageTranslation: any) {
++  const handlers = new Map<string, Function>(), sent: unknown[][] = [];
++  const ipc = Object.assign(new EventEmitter(), { handle: (name: string, handler: Function) => handlers.set(name, handler), removeHandler: (name: string) => handlers.delete(name) });
++  const frame = { url: 'http://127.0.0.1:4327/' };
++  const contents = { mainFrame: frame, send: (...args: unknown[]) => sent.push(args) };
++  const event = { sender: contents, senderFrame: frame };
++  const bridge = installDesktopBridge({ ipcMain: ipc, window: { webContents: contents }, isLocalPage: (url: string) => url.startsWith('http://127.0.0.1:4327/'), backupStore: {}, pageTranslation });
++  const call = (name: string, value?: unknown, from: any = event) => handlers.get(name)!(from, value);
++  return { handlers, sent, event, bridge, call };
++}
++
++function fakeController() {
++  const calls: unknown[][] = [];
++  return {
++    calls,
++    async open(...args: unknown[]) { calls.push(['open', ...args]); },
++    setPage(...args: unknown[]) { calls.push(['setPage', ...args]); },
++    retry(...args: unknown[]) { calls.push(['retry', ...args]); },
++    async read(...args: unknown[]) { calls.push(['read', ...args]); return new Uint8Array([1]); },
++  };
++}
++
++test('page translation reports itself disabled without a controller', async () => {
++  const { call, handlers } = harness(null);
++  assert.equal(await call('learn:pt-enabled'), false);
++  assert.equal(handlers.has('learn:pt-page'), false);
++});
++
++test('valid page translation calls reach the controller', async () => {
++  const controller = fakeController(), { call } = harness(controller);
++  assert.equal(await call('learn:pt-enabled'), true);
++  await call('learn:pt-open', { hash: HASH, bytes: new Uint8Array([1, 2]), pageCount: 15 });
++  await call('learn:pt-page', { hash: HASH, page: 2, auto: true });
++  await call('learn:pt-retry', { hash: HASH, page: 3 });
++  assert.deepEqual([...(await call('learn:pt-read', { hash: HASH, page: 2 }))], [1]);
++  assert.deepEqual(controller.calls.map(item => item[0]), ['open', 'setPage', 'retry', 'read']);
++  assert.deepEqual(controller.calls[1], ['setPage', HASH, 2, { auto: true }]);
++});
++
++test('untrusted senders and malformed page requests are rejected', async () => {
++  const controller = fakeController(), { call, event } = harness(controller);
++  await call('learn:pt-open', { hash: HASH, bytes: new Uint8Array([1]), pageCount: 15 });
++  controller.calls.length = 0;
++  await assert.rejects(async () => call('learn:pt-page', { hash: HASH, page: 1, auto: true }, { ...event, senderFrame: { url: 'https://foreign.example/' } }));
++  for (const bad of [
++    { hash: '../../x', page: 1, auto: true },
++    { hash: HASH, page: -1, auto: true },
++    { hash: HASH, page: 1.5, auto: true },
++    { hash: HASH, page: 15, auto: true },
++    { hash: HASH, page: 1, auto: 'yes' },
++    { hash: 'd'.repeat(64), page: 1, auto: true },
++  ]) await assert.rejects(async () => call('learn:pt-page', bad), JSON.stringify(bad));
++  await assert.rejects(async () => call('learn:pt-open', { hash: HASH, bytes: 'not bytes', pageCount: 15 }));
++  await assert.rejects(async () => call('learn:pt-open', { hash: HASH, bytes: new Uint8Array([1]), pageCount: 5001 }));
++  assert.deepEqual(controller.calls, []);
++});
++
++test('status updates are pushed to the page', () => {
++  const { bridge, sent } = harness(fakeController());
++  bridge.sendPageTranslationStatus({ hash: HASH, done: [0], running: [], failed: [], stopped: false });
++  assert.deepEqual(sent.at(-1), ['learn:pt-status', { hash: HASH, done: [0], running: [], failed: [], stopped: false }]);
++});
++
++test('model activity is counted around chat requests, including aborted ones', async () => {
++  const activity: number[] = [];
++  const server: Server = createAppServer({ env: {}, demoDuration: 200, onModelActivity: (count: number) => activity.push(count) });
++  server.listen(0, '127.0.0.1'); await once(server, 'listening');
++  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
++  try {
++    const body = JSON.stringify({ kind: 'main', messages: [{ role: 'user', content: '什么是广义相对论？' }] });
++    await (await fetch(base + '/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })).text();
++    assert.deepEqual(activity, [1, 0]);
++    const controller = new AbortController();
++    const response = await fetch(base + '/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: controller.signal });
++    controller.abort();
++    await response.text().catch(() => {});
++    for (let i = 0; i < 50 && activity.length < 4; i++) await new Promise(resolve => setTimeout(resolve, 10));
++    assert.deepEqual(activity, [1, 0, 1, 0]);
++  } finally { server.closeAllConnections(); server.close(); }
++});
+-- 
+2.56.0.windows.4
+

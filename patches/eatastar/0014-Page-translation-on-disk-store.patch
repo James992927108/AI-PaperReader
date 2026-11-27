@@ -1,0 +1,206 @@
+From 4c65c4cbd7295301ce4395779b019d0a8d932625 Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 10:57:49 +0800
+Subject: [PATCH] Page translation: on-disk store
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../client/desktop/page-translation-store.cjs | 98 +++++++++++++++++++
+ .../tests/page-translation-store.test.ts      | 80 +++++++++++++++
+ 2 files changed, 178 insertions(+)
+ create mode 100644 outputs/client/desktop/page-translation-store.cjs
+ create mode 100644 outputs/client/tests/page-translation-store.test.ts
+
+diff --git a/outputs/client/desktop/page-translation-store.cjs b/outputs/client/desktop/page-translation-store.cjs
+new file mode 100644
+index 0000000..bacd464
+--- /dev/null
++++ b/outputs/client/desktop/page-translation-store.cjs
+@@ -0,0 +1,98 @@
++/**
++ * Local patch: on-disk store for rolling page translation.
++ *
++ *   <directory>/<sha256>/source.pdf            the original, verified against its hash
++ *   <directory>/<sha256>/batch-<a>-<b>.pdf     pdf2zh mono output for pages a..b (1-based)
++ *   <directory>/<sha256>/index.json            { schemaVersion, lastOpened, pages: {page: file}, failed }
++ *
++ * Pages in the API are 0-based. The store can be regenerated, so it is not part of backups.
++ */
++const fs = require('node:fs/promises');
++const { join, basename } = require('node:path');
++const { createHash, randomUUID } = require('node:crypto');
++
++const HASH = /^[a-f0-9]{64}$/;
++const BATCH = /^batch-\d+-\d+\.pdf$/;
++
++function createPageTranslationStore({ directory, limitBytes, now = Date.now }) {
++  const folder = hash => {
++    if (typeof hash !== 'string' || !HASH.test(hash)) throw new Error('Invalid document hash');
++    return join(directory, hash);
++  };
++  const indexPath = hash => join(folder(hash), 'index.json');
++  const readIndex = async hash => {
++    try {
++      const index = JSON.parse(await fs.readFile(indexPath(hash), 'utf8'));
++      if (index?.schemaVersion === 1 && index.pages && Array.isArray(index.failed)) return index;
++    } catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error; }
++    return { schemaVersion: 1, lastOpened: 0, pages: {}, failed: [] };
++  };
++  const writeIndex = async (hash, index) => {
++    const temporary = indexPath(hash) + '.tmp-' + randomUUID();
++    await fs.writeFile(temporary, JSON.stringify(index), 'utf8');
++    await fs.rename(temporary, indexPath(hash));
++  };
++  const exists = path => fs.access(path).then(() => true, () => false);
++  const summary = async (hash, index) => ({
++    hasSource: await exists(join(folder(hash), 'source.pdf')),
++    done: Object.keys(index.pages).map(Number).sort((a, b) => a - b),
++    failed: [...index.failed].sort((a, b) => a - b),
++  });
++  const update = async (hash, change) => { const index = await readIndex(hash); change(index); await writeIndex(hash, index); return index; };
++
++  return {
++    sourcePath: hash => join(folder(hash), 'source.pdf'),
++    batchPath: (hash, pages) => join(folder(hash), `batch-${Math.min(...pages) + 1}-${Math.max(...pages) + 1}.pdf`),
++    async open(hash, bytes) {
++      const dir = folder(hash);
++      const source = join(dir, 'source.pdf');
++      if (bytes && !(await exists(source))) {
++        if (createHash('sha256').update(bytes).digest('hex') !== hash) throw new Error('Document bytes do not match their hash');
++        await fs.mkdir(dir, { recursive: true });
++        const temporary = source + '.tmp-' + randomUUID();
++        await fs.writeFile(temporary, bytes);
++        await fs.rename(temporary, source);
++      }
++      if (!(await exists(dir))) return { hasSource: false, done: [], failed: [] };
++      return summary(hash, await update(hash, index => { index.lastOpened = now(); }));
++    },
++    async recordBatch(hash, pages, file) {
++      const name = basename(file);
++      if (!BATCH.test(name)) throw new Error('Invalid batch file');
++      await update(hash, index => {
++        for (const page of pages) index.pages[page] = name;
++        index.failed = index.failed.filter(page => !pages.includes(page));
++      });
++    },
++    async recordFailure(hash, pages) { await update(hash, index => { index.failed = [...new Set([...index.failed, ...pages])]; }); },
++    async clearFailure(hash, page) { await update(hash, index => { index.failed = index.failed.filter(item => item !== page); }); },
++    async readPage(hash, page) {
++      const name = (await readIndex(hash)).pages[page];
++      if (!name || !BATCH.test(name)) return null;
++      try { return new Uint8Array(await fs.readFile(join(folder(hash), name))); }
++      catch (error) { if (error.code === 'ENOENT') return null; throw error; }
++    },
++    async prune(keepHash) {
++      let entries;
++      try { entries = (await fs.readdir(directory, { withFileTypes: true })).filter(entry => entry.isDirectory() && HASH.test(entry.name)); }
++      catch (error) { if (error.code === 'ENOENT') return 0; throw error; }
++      const documents = [];
++      for (const entry of entries) {
++        const dir = join(directory, entry.name);
++        let size = 0;
++        for (const file of await fs.readdir(dir)) size += (await fs.stat(join(dir, file))).size;
++        documents.push({ hash: entry.name, dir, size, lastOpened: (await readIndex(entry.name)).lastOpened });
++      }
++      let total = documents.reduce((sum, item) => sum + item.size, 0), removed = 0;
++      for (const item of documents.sort((a, b) => a.lastOpened - b.lastOpened)) {
++        if (total <= limitBytes) break;
++        if (item.hash === keepHash) continue;
++        await fs.rm(item.dir, { recursive: true, force: true });
++        total -= item.size; removed++;
++      }
++      return removed;
++    },
++  };
++}
++
++module.exports = { createPageTranslationStore };
+diff --git a/outputs/client/tests/page-translation-store.test.ts b/outputs/client/tests/page-translation-store.test.ts
+new file mode 100644
+index 0000000..a08e890
+--- /dev/null
++++ b/outputs/client/tests/page-translation-store.test.ts
+@@ -0,0 +1,80 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { createHash } from 'node:crypto';
++import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
++import { fileURLToPath } from 'node:url';
++import { join } from 'node:path';
++import { createRequire } from 'node:module';
++
++const require = createRequire(import.meta.url);
++const { createPageTranslationStore } = require('../desktop/page-translation-store.cjs');
++const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
++function folder() {
++  const root = fileURLToPath(new URL('../../../work/page-translation-tests/', import.meta.url));
++  mkdirSync(root, { recursive: true });
++  const directory = mkdtempSync(join(root, 'store-'));
++  return { directory, close: () => rmSync(directory, { recursive: true, force: true }) };
++}
++const source = new TextEncoder().encode('%PDF-source-A');
++const hash = sha(source);
++
++test('a source whose bytes do not match the hash is rejected and nothing is written', async () => {
++  const dir = folder();
++  try {
++    const store = createPageTranslationStore({ directory: dir.directory, limitBytes: 1e9 });
++    await assert.rejects(store.open(hash, new TextEncoder().encode('other')), /hash/i);
++    assert.equal(existsSync(store.sourcePath(hash)), false);
++  } finally { dir.close(); }
++});
++
++test('translated batches survive a restart and are read back by page', async () => {
++  const dir = folder();
++  try {
++    const store = createPageTranslationStore({ directory: dir.directory, limitBytes: 1e9 });
++    assert.deepEqual(await store.open(hash, source), { hasSource: true, done: [], failed: [] });
++    const file = store.batchPath(hash, [2, 3, 4]);
++    assert.match(file, /batch-3-5\.pdf$/);
++    writeFileSync(file, 'BATCH');
++    await store.recordBatch(hash, [2, 3, 4], file);
++    const reopened = createPageTranslationStore({ directory: dir.directory, limitBytes: 1e9 });
++    assert.deepEqual(await reopened.open(hash), { hasSource: true, done: [2, 3, 4], failed: [] });
++    assert.equal(new TextDecoder().decode((await reopened.readPage(hash, 3))!), 'BATCH');
++    assert.equal(await reopened.readPage(hash, 5), null);
++  } finally { dir.close(); }
++});
++
++test('hashes that are not 64 hex characters are refused', async () => {
++  const dir = folder();
++  try {
++    const store = createPageTranslationStore({ directory: dir.directory, limitBytes: 1e9 });
++    await assert.rejects(store.open('../x'));
++    assert.throws(() => store.sourcePath('../../etc'));
++  } finally { dir.close(); }
++});
++
++test('failed pages are remembered until cleared', async () => {
++  const dir = folder();
++  try {
++    const store = createPageTranslationStore({ directory: dir.directory, limitBytes: 1e9 });
++    await store.open(hash, source);
++    await store.recordFailure(hash, [5]);
++    assert.deepEqual((await store.open(hash)).failed, [5]);
++    await store.clearFailure(hash, 5);
++    assert.deepEqual((await store.open(hash)).failed, []);
++  } finally { dir.close(); }
++});
++
++test('pruning removes the least recently opened document but never the one being read', async () => {
++  const dir = folder();
++  try {
++    let clock = 1000;
++    const store = createPageTranslationStore({ directory: dir.directory, limitBytes: 1, now: () => clock });
++    const other = new TextEncoder().encode('%PDF-source-B'), otherHash = sha(other);
++    await store.open(hash, source);
++    clock = 2000;
++    await store.open(otherHash, other);
++    assert.equal(await store.prune(otherHash), 1);
++    assert.equal(existsSync(store.sourcePath(hash)), false);
++    assert.equal(existsSync(store.sourcePath(otherHash)), true);
++  } finally { dir.close(); }
++});
+-- 
+2.56.0.windows.4
+

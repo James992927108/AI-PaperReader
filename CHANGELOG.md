@@ -1,5 +1,9 @@
 # Eatastar 本機版本紀錄
 
+## v1.4.0 — 2026-11-27（build 20261127.7，上游 0.1.45）
+
+- PDF 原文｜譯文切換與滾動式背景翻譯（pdf2zh 常駐 worker，讀第 N 頁時背景翻第 N～N+4 頁，保留版面）
+
 ## v1.3.0 — 2026-11-27（build 20261127.6，上游 0.1.45）
 
 - 劃詞翻譯提示詞範本（6 組）；Eatastar 開著時模型常駐，關閉時釋放 VRAM（可在 config\ollama.json 設 OLLAMA_KEEP_ALIVE 改回定時釋放）

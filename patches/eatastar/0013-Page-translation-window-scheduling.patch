@@ -1,0 +1,85 @@
+From 3207161e4137736e9935d924ef80a005e5c3acdc Mon Sep 17 00:00:00 2001
+From: "AnthonyTeng" <james992927108@gmail.com>
+Date: Fri, 27 Nov 2026 10:57:14 +0800
+Subject: [PATCH] Page translation: window scheduling
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../desktop/page-translation-schedule.cjs     | 22 ++++++++++++
+ .../tests/page-translation-schedule.test.ts   | 35 +++++++++++++++++++
+ 2 files changed, 57 insertions(+)
+ create mode 100644 outputs/client/desktop/page-translation-schedule.cjs
+ create mode 100644 outputs/client/tests/page-translation-schedule.test.ts
+
+diff --git a/outputs/client/desktop/page-translation-schedule.cjs b/outputs/client/desktop/page-translation-schedule.cjs
+new file mode 100644
+index 0000000..19488d1
+--- /dev/null
++++ b/outputs/client/desktop/page-translation-schedule.cjs
+@@ -0,0 +1,22 @@
++/**
++ * Local patch: which pages the rolling page translation asks for next.
++ * Pages are 0-based. The window is the current page and the `ahead` pages after it;
++ * the nearest free page starts a batch of at most `size` consecutive free pages.
++ */
++function inWindow(page, current, ahead = 4) {
++  return page >= current && page <= current + ahead;
++}
++
++function nextBatch({ current, pageCount, done, blocked, ahead = 4, size = 3 }) {
++  const last = Math.min(pageCount - 1, current + ahead);
++  const free = page => !done.has(page) && !blocked.has(page);
++  for (let page = Math.max(0, current); page <= last; page++) {
++    if (!free(page)) continue;
++    const batch = [page];
++    while (batch.length < size && page + batch.length <= last && free(page + batch.length)) batch.push(page + batch.length);
++    return batch;
++  }
++  return [];
++}
++
++module.exports = { nextBatch, inWindow };
+diff --git a/outputs/client/tests/page-translation-schedule.test.ts b/outputs/client/tests/page-translation-schedule.test.ts
+new file mode 100644
+index 0000000..2ce08f3
+--- /dev/null
++++ b/outputs/client/tests/page-translation-schedule.test.ts
+@@ -0,0 +1,35 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { createRequire } from 'node:module';
++
++const require = createRequire(import.meta.url);
++const { nextBatch, inWindow } = require('../desktop/page-translation-schedule.cjs');
++const range = (from: number, to: number) => new Set(Array.from({ length: to - from + 1 }, (_, i) => from + i));
++const none = new Set<number>();
++
++test('starts at the current page and moves ahead in batches of at most three', () => {
++  assert.deepEqual(nextBatch({ current: 0, pageCount: 92, done: none, blocked: none }), [0, 1, 2]);
++  assert.deepEqual(nextBatch({ current: 0, pageCount: 92, done: range(0, 2), blocked: none }), [3, 4]);
++  assert.deepEqual(nextBatch({ current: 0, pageCount: 92, done: range(0, 4), blocked: none }), []);
++});
++
++test('takes the nearest free page and only consecutive free pages', () => {
++  assert.deepEqual(nextBatch({ current: 2, pageCount: 92, done: new Set([3]), blocked: none }), [2]);
++  assert.deepEqual(nextBatch({ current: 2, pageCount: 92, done: new Set([2]), blocked: none }), [3, 4, 5]);
++});
++
++test('never asks for pages past the end of the document', () => {
++  assert.deepEqual(nextBatch({ current: 90, pageCount: 92, done: none, blocked: none }), [90, 91]);
++  assert.deepEqual(nextBatch({ current: 0, pageCount: 2, done: none, blocked: none }), [0, 1]);
++});
++
++test('running or failed pages are skipped', () => {
++  assert.deepEqual(nextBatch({ current: 0, pageCount: 92, done: none, blocked: new Set([0]) }), [1, 2, 3]);
++});
++
++test('the window is the current page and the four after it', () => {
++  assert.equal(inWindow(6, 2), true);
++  assert.equal(inWindow(2, 2), true);
++  assert.equal(inWindow(7, 2), false);
++  assert.equal(inWindow(1, 2), false);
++});
+-- 
+2.56.0.windows.4
+
