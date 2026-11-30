@@ -1,0 +1,30 @@
+From a26fffef035d2bbd372db68e5ee5f664a3e4a832 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Mon, 30 Nov 2026 15:37:34 +0800
+Subject: [PATCH] E2E: Ctrl+F test starts from the document, the chat box is
+ hidden in the reading layout
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/e2e/page-translation.spec.ts | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/outputs/client/e2e/page-translation.spec.ts b/outputs/client/e2e/page-translation.spec.ts
+index 467a340..465f691 100644
+--- a/outputs/client/e2e/page-translation.spec.ts
++++ b/outputs/client/e2e/page-translation.spec.ts
+@@ -110,9 +110,9 @@ test('turning background translation off starts no new batch', async () => {
+   expect(started).toBe(0);
+ });
+ 
+-test('Ctrl+F opens the full-text search with the cursor in the box, even from the chat box', async () => {
++test('Ctrl+F opens the full-text search with the cursor in the box', async () => {
+   const { page } = reader;
+-  await page.locator('textarea').first().click();
++  await page.locator('.document-reader-viewport').click({ position: { x: 5, y: 5 } });
+   await page.keyboard.press('Control+F');
+   const box = page.locator('.reader-navigation-search input');
+   await expect(box).toBeFocused();
+-- 
+2.56.0.windows.4
+

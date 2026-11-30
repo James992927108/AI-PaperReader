@@ -53,6 +53,8 @@ Copy-Linked "$Root\data\babeldoc-cache" "$Program\data\pdf2zh-home\.cache\babeld
 New-Item -ItemType Directory -Force "$Program\scripts", "$Program\config" | Out-Null
 foreach ($f in 'pdf2zh-worker.py', 'prompt-zh-TW.txt', 'env.ps1', 'start.ps1', 'stop.ps1') { New-Item -ItemType HardLink -Path "$Program\scripts\$f" -Target "$Root\scripts\$f" | Out-Null }
 foreach ($f in 'start.cmd', 'stop.cmd') { New-Item -ItemType HardLink -Path "$Program\$f" -Target "$Root\$f" | Out-Null }
+# The kept-terms list: without it, terms that look like plain words (POST code, Redfish) get translated.
+New-Item -ItemType HardLink -Path "$Program\config\terms.txt" -Target "$Root\config\terms.txt" | Out-Null
 Write-Utf8 "$Program\config\ollama.json" (Get-PortableOllamaConfig (Get-Content "$Root\config\ollama.json" -Raw) | ConvertTo-Json -Depth 5)
 $pdf2zh = Get-Content "$Root\config\pdf2zh.json" -Raw | ConvertFrom-Json
 $pdf2zh.python = '../apps/python/python.exe'

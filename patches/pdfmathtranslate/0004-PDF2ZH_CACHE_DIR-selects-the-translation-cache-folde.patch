@@ -1,0 +1,54 @@
+From d4a9bb302353ca646a2027ff5d4416c16921f2d9 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Mon, 30 Nov 2026 15:33:15 +0800
+Subject: [PATCH] PDF2ZH_CACHE_DIR selects the translation cache folder
+
+Lets the reader's E2E runs keep the fixture's translations out of the user's real cache.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ pdf2zh/cache.py    |  3 ++-
+ test/test_cache.py | 16 ++++++++++++++++
+ 2 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/pdf2zh/cache.py b/pdf2zh/cache.py
+index 246e3ac4..d42c043b 100644
+--- a/pdf2zh/cache.py
++++ b/pdf2zh/cache.py
+@@ -91,7 +91,8 @@ class TranslationCache:
+ 
+ 
+ def init_db(remove_exists=False):
+-    cache_folder = os.path.join(os.path.expanduser("~"), ".cache", "pdf2zh")
++    # PDF2ZH_CACHE_DIR keeps test runs out of the user's real translation cache.
++    cache_folder = os.environ.get("PDF2ZH_CACHE_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "pdf2zh")
+     os.makedirs(cache_folder, exist_ok=True)
+     # The current version does not support database migration, so add the version number to the file name.
+     cache_db_path = os.path.join(cache_folder, "cache.v1.db")
+diff --git a/test/test_cache.py b/test/test_cache.py
+index 1b128d0a..a7b40d81 100644
+--- a/test/test_cache.py
++++ b/test/test_cache.py
+@@ -209,3 +209,19 @@ class TestCache(unittest.TestCase):
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++class TestCacheFolder(unittest.TestCase):
++    def test_cache_dir_from_environment(self):
++        import os
++        import tempfile
++
++        folder = tempfile.mkdtemp()
++        os.environ["PDF2ZH_CACHE_DIR"] = folder
++        try:
++            cache.init_db()
++            self.assertEqual(os.path.dirname(cache.db.database), folder)
++        finally:
++            del os.environ["PDF2ZH_CACHE_DIR"]
++            cache.db.close()
++            cache.init_db()
+-- 
+2.56.0.windows.4
+

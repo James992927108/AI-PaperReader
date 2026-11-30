@@ -1,0 +1,592 @@
+From c273e7d42c681d190d93ec162461e3901e475ab6 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Mon, 30 Nov 2026 15:33:15 +0800
+Subject: [PATCH] Page translation review fixes, startup diagnostics, Ctrl+F
+ search
+
+- Pages that failed in this session stay failed when the document is reopened
+- After two worker crashes only retry / re-translate start Python again; a retry that works resumes
+- Index reads and renames wait out a short EPERM / EBUSY on Windows
+- startup.log: document opened, background mode, rejected or failed open
+- Ctrl+F opens the full-text search (selected text becomes the query), also inside ebook chapters
+- E2E: old profiles removed, fixture uses its own pdf2zh cache, first batch only has to include page 1
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/desktop-bridge.cjs     |  9 ++-
+ .../client/desktop/page-translation-store.cjs | 19 +++++-
+ outputs/client/desktop/page-translation.cjs   | 33 ++++++----
+ outputs/client/e2e/app.ts                     | 11 +++-
+ outputs/client/e2e/page-translation.spec.ts   | 17 ++++-
+ .../client/src/components/DocumentReader.tsx  |  5 +-
+ outputs/client/src/components/EbookReader.tsx | 10 ++-
+ .../src/components/ReaderNavigation.tsx       | 16 ++++-
+ .../client/src/components/useFindShortcut.ts  | 20 ++++++
+ .../client/src/domain/reader-navigation.ts    | 13 ++++
+ .../tests/page-translation-store.test.ts      | 30 +++++++++
+ outputs/client/tests/page-translation.test.ts | 65 +++++++++++++++++++
+ .../client/tests/reader-navigation.test.ts    | 11 ++++
+ 13 files changed, 235 insertions(+), 24 deletions(-)
+ create mode 100644 outputs/client/src/components/useFindShortcut.ts
+
+diff --git a/outputs/client/desktop/desktop-bridge.cjs b/outputs/client/desktop/desktop-bridge.cjs
+index f11a473..d4bb9fa 100644
+--- a/outputs/client/desktop/desktop-bridge.cjs
++++ b/outputs/client/desktop/desktop-bridge.cjs
+@@ -48,8 +48,13 @@ function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, pageT
+     ipcMain.handle('learn:pt-open', async (event, value) => {
+       if (!trusted(event)) throw new Error('此页面无法使用页面翻译。');
+       const { hash, bytes, pageCount } = value || {};
+-      if (typeof hash !== 'string' || !PAGE_TRANSLATION_HASH.test(hash) || !(bytes instanceof Uint8Array) || bytes.length > PAGE_TRANSLATION_MAX_BYTES || !Number.isInteger(pageCount) || pageCount < 1 || pageCount > 5000) throw new Error('页面翻译请求不正确。');
+-      await pageTranslation.open(hash, bytes, pageCount);
++      if (typeof hash !== 'string' || !PAGE_TRANSLATION_HASH.test(hash) || !(bytes instanceof Uint8Array) || bytes.length > PAGE_TRANSLATION_MAX_BYTES || !Number.isInteger(pageCount) || pageCount < 1 || pageCount > 5000) {
++        log('page-translation-open-rejected', { bytes: bytes?.length ?? null, pages: Number.isInteger(pageCount) ? pageCount : null });
++        throw new Error('页面翻译请求不正确。');
++      }
++      // A failure here leaves the document without translation and the renderer silent about it.
++      try { await pageTranslation.open(hash, bytes, pageCount); }
++      catch (error) { log('page-translation-open-failed', { code: error?.code || 'UNKNOWN' }); throw error; }
+       pageCounts.set(hash, pageCount);
+     });
+     ipcMain.handle('learn:pt-page', (event, value) => {
+diff --git a/outputs/client/desktop/page-translation-store.cjs b/outputs/client/desktop/page-translation-store.cjs
+index 030ffea..79c80d3 100644
+--- a/outputs/client/desktop/page-translation-store.cjs
++++ b/outputs/client/desktop/page-translation-store.cjs
+@@ -17,6 +17,18 @@ const HASH = /^[a-f0-9]{64}$/;
+ const BATCH = /^batch-(\d+)-(\d+)\.pdf$/;
+ const BATCH_TEXT = /^(batch-\d+-\d+)\.json$/;
+ 
++// On Windows a rename onto a file that another handle is reading (our own readPage/prune, an
++// antivirus scan, the search indexer) fails with EPERM or EBUSY for a moment.
++const BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
++async function retryBusy(run, { attempts = 5, wait = attempt => new Promise(resolve => setTimeout(resolve, 20 * 2 ** attempt)) } = {}) {
++  for (let attempt = 0; ; attempt++) {
++    try { return await run(); } catch (error) {
++      if (!BUSY.has(error?.code) || attempt >= attempts - 1) throw error;
++      await wait(attempt);
++    }
++  }
++}
++
+ function createPageTranslationStore({ directory, limitBytes, now = Date.now }) {
+   const folder = hash => {
+     if (typeof hash !== 'string' || !HASH.test(hash)) throw new Error('Invalid document hash');
+@@ -25,7 +37,7 @@ function createPageTranslationStore({ directory, limitBytes, now = Date.now }) {
+   const indexPath = hash => join(folder(hash), 'index.json');
+   const readIndex = async hash => {
+     try {
+-      const index = JSON.parse(await fs.readFile(indexPath(hash), 'utf8'));
++      const index = JSON.parse(await retryBusy(() => fs.readFile(indexPath(hash), 'utf8')));
+       if (index?.schemaVersion === 1 && index.pages && Array.isArray(index.failed)) return index;
+     } catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error; }
+     return { schemaVersion: 1, lastOpened: 0, pages: {}, failed: [] };
+@@ -33,7 +45,8 @@ function createPageTranslationStore({ directory, limitBytes, now = Date.now }) {
+   const writeIndex = async (hash, index) => {
+     const temporary = indexPath(hash) + '.tmp-' + randomUUID();
+     await fs.writeFile(temporary, JSON.stringify(index), 'utf8');
+-    await fs.rename(temporary, indexPath(hash));
++    try { await retryBusy(() => fs.rename(temporary, indexPath(hash))); }
++    catch (error) { await fs.rm(temporary, { force: true }).catch(() => {}); throw error; }
+   };
+   const exists = path => fs.access(path).then(() => true, () => false);
+   const summary = async (hash, index) => ({
+@@ -137,4 +150,4 @@ function createPageTranslationStore({ directory, limitBytes, now = Date.now }) {
+   };
+ }
+ 
+-module.exports = { createPageTranslationStore };
++module.exports = { createPageTranslationStore, retryBusy };
+diff --git a/outputs/client/desktop/page-translation.cjs b/outputs/client/desktop/page-translation.cjs
+index 8e76565..e502ff4 100644
+--- a/outputs/client/desktop/page-translation.cjs
++++ b/outputs/client/desktop/page-translation.cjs
+@@ -78,7 +78,7 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+     // Pages that will be translated without the reader moving: the wanted page and, with
+     // background translation, the rest of the window. Others wait until the reader gets there.
+     const queued = new Set();
+-    if (doc.wanted !== null && !doc.done.has(doc.wanted)) queued.add(doc.wanted);
++    if (wantedPage(doc) !== null) queued.add(doc.wanted);
+     if (doc.auto && !stopped) for (let page = doc.current; page < doc.pageCount && inWindow(page, doc.current); page++) if (!doc.done.has(page) && !doc.failed.has(page)) queued.add(page);
+     const mine = running?.hash === active;
+     onStatus({
+@@ -87,6 +87,9 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+       ...(mine && running.progress ? { progress: { ...running.progress } } : {}),
+     });
+   };
++  // After two crashes only an explicit retry or re-translate may start Python again; plain page
++  // turns in the translated view would otherwise respawn it on every page.
++  const wantedPage = doc => doc.wanted !== null && !doc.done.has(doc.wanted) && (!stopped || doc.forced === doc.wanted) ? doc.wanted : null;
+   const storeError = error => log('page-translation-store-error', { code: error?.code || 'UNKNOWN' });
+   // Logged once per change, so startup.log shows why nothing is being translated.
+   const waiting = reason => {
+@@ -143,6 +146,8 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+       // Exits before "ready" count too, so a broken setup cannot respawn Python on every page turn.
+       log('page-translation-worker-exit', { pages: running?.pages.length ?? 0, ready: wasReady });
+       running = null; crashes++; if (crashes >= 2) stopped = true;
++      // One click is one attempt.
++      for (const doc of docs.values()) doc.forced = null;
+       emit();
+     });
+   }
+@@ -154,7 +159,7 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+     if (isBusy()) return waiting('busy');
+     if (!isVisible()) return waiting('hidden');
+     let pages = [], ahead = false;
+-    if (doc.wanted !== null && !doc.done.has(doc.wanted)) pages = [doc.wanted];
++    if (wantedPage(doc) !== null) pages = [doc.wanted];
+     else if (doc.auto && !stopped) {
+       pages = windowBatch(doc);
+       const wantsAhead = !pages.length && Boolean(gpuLoad) && aheadBatch(doc).length > 0;
+@@ -166,7 +171,7 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+         if (wantsAhead && gpu.known) { pages = aheadBatch(doc); ahead = true; }
+       }
+     }
+-    if (!pages.length) return waiting(stopped && doc.auto ? 'stopped' : null);
++    if (!pages.length) return waiting(stopped && (doc.auto || doc.wanted !== null) ? 'stopped' : null);
+     ensureWorker();
+     if (!ready) return waiting('starting');
+     waiting(null);
+@@ -188,7 +193,8 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+       if (finished.discard) {
+         await store.clear(finished.hash, []);
+       } else if (message.ok === true) {
+-        crashes = 0;
++        // A retry that works shows the worker is fine again.
++        crashes = 0; stopped = false;
+         await store.recordBatch(finished.hash, finished.pages, finished.output);
+         for (const page of finished.pages) { doc.done.add(page); doc.failed.delete(page); }
+       } else if (!message.cancelled) {
+@@ -200,7 +206,7 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+       // Must never reach unhandledRejection, which quits the reader without saving.
+       storeError(error);
+     } finally {
+-      if (doc.wanted !== null && finished.pages.includes(doc.wanted) && !message.cancelled && !finished.discard) doc.wanted = null;
++      if (doc.wanted !== null && finished.pages.includes(doc.wanted) && !message.cancelled && !finished.discard) { doc.wanted = null; doc.forced = null; }
+       running = null; lastBatchEnd = now();
+       emit();
+       pump();
+@@ -210,21 +216,26 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+   return {
+     async open(hash, bytes, pageCount) {
+       const saved = await store.open(hash, bytes);
+-      // Earlier failures are shown again only if they fail again: the cause (model not loaded,
+-      // VRAM full) is usually gone in a new session.
+-      docs.set(hash, { pageCount, done: new Set(saved.done), failed: new Set(), current: 0, auto: false, wanted: null });
++      // Failures from an earlier session are tried once more: the cause (model not loaded,
++      // VRAM full) is usually gone by then. Failures from this session stay, so switching
++      // between two papers does not translate the same broken pages again every time.
++      const known = docs.get(hash);
++      docs.set(hash, { pageCount, done: new Set(saved.done), failed: known ? known.failed : new Set(), current: 0, auto: false, wanted: null, forced: null });
++      log('page-translation-open', { pages: pageCount, done: saved.done.length, earlierFailures: known ? 0 : saved.failed.length });
+       await store.prune(hash).catch(() => 0);
+     },
+     setPage(hash, page, { auto }) {
+       const doc = docs.get(hash);
+-      if (!doc) return;
++      if (!doc) return log('page-translation-unknown-document');
++      if (doc.auto !== auto || active !== hash) log('page-translation-mode', { auto });
+       active = hash; doc.current = page; doc.auto = auto; doc.wanted = auto ? null : page;
++      if (doc.forced !== doc.wanted) doc.forced = null;
+       cancelIfStale(); emit(); pump();
+     },
+     retry(hash, page) {
+       const doc = docs.get(hash);
+       if (!doc) return;
+-      active = hash; doc.failed.delete(page); doc.wanted = page;
++      active = hash; doc.failed.delete(page); doc.wanted = page; doc.forced = page;
+       void store.clearFailure(hash, page).catch(storeError);
+       cancelIfStale(); emit(); pump();
+     },
+@@ -239,7 +250,7 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+         if (!running.cancelled) { running.cancelled = true; worker?.send({ cancel: running.id }); }
+       }
+       if (all) { doc.done.clear(); doc.failed.clear(); } else { doc.done.delete(page); doc.failed.delete(page); }
+-      active = hash; doc.wanted = page;
++      active = hash; doc.wanted = page; doc.forced = page;
+       emit();
+       try { await store.clear(hash, pages); } catch (error) { storeError(error); }
+       emit(); pump();
+diff --git a/outputs/client/e2e/app.ts b/outputs/client/e2e/app.ts
+index 90dd82d..a479393 100644
+--- a/outputs/client/e2e/app.ts
++++ b/outputs/client/e2e/app.ts
+@@ -1,6 +1,6 @@
+ import { _electron as electron, type ElectronApplication, type Page } from '@playwright/test';
+ import { execFileSync } from 'node:child_process';
+-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
++import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+ import { dirname, join, resolve } from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ 
+@@ -10,6 +10,13 @@ const client = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+ export const root = process.env.PAPERREADER_ROOT || resolve(client, '../../../..');
+ const executable = process.env.EATASTAR_EXE || join(root, 'apps', 'eatastar', 'AI-Embedded-Paper-PDF-Reader.exe');
+ const work = join(client, '..', '..', 'work', 'e2e');
++// The fixture's translations go to a cache of their own, not the developer's pdf2zh cache.
++// Kept between runs so repeated runs do not translate the fixture again.
++const translationCache = join(work, 'pdf2zh-cache');
++
++// Profiles of earlier runs; one run (one worker, see playwright.config.ts) loads this module once.
++mkdirSync(work, { recursive: true });
++for (const entry of readdirSync(work)) if (entry.startsWith('profile-')) rmSync(join(work, entry), { recursive: true, force: true });
+ 
+ export function newProfile(): string {
+   if (process.env.PAPERREADER_PORTABLE) {
+@@ -50,7 +57,7 @@ export async function launch(profile: string): Promise<Reader> {
+   if (!existsSync(executable)) throw new Error(`Build the app first: ${executable}`);
+   // PAPERREADER_PORTABLE=1 tests a packaged copy as a colleague runs it: no profile override,
+   // so the app has to find its own data folder (config/portable.json).
+-  const env = process.env.PAPERREADER_PORTABLE ? { ...process.env } : { ...process.env, MARGIN_USER_DATA: profile };
++  const env = process.env.PAPERREADER_PORTABLE ? { ...process.env } : { ...process.env, MARGIN_USER_DATA: profile, PDF2ZH_CACHE_DIR: translationCache };
+   delete (env as any)[process.env.PAPERREADER_PORTABLE ? 'MARGIN_USER_DATA' : ''];
+   const app = await electron.launch({ executablePath: executable, env: env as Record<string, string> });
+   const page = await app.firstWindow();
+diff --git a/outputs/client/e2e/page-translation.spec.ts b/outputs/client/e2e/page-translation.spec.ts
+index a89540c..467a340 100644
+--- a/outputs/client/e2e/page-translation.spec.ts
++++ b/outputs/client/e2e/page-translation.spec.ts
+@@ -13,7 +13,8 @@ test.beforeAll(async () => {
+ test.afterAll(async () => { if (reader) await close(reader); });
+ 
+ test('opening a PDF starts background translation of the first pages', async () => {
+-  await expect.poll(async () => (await lastStatus(reader.page))?.running ?? [], { timeout: 180_000 }).toEqual([0, 1, 2]);
++  // Batch size is the scheduler's business; the first batch only has to include page 1.
++  await expect.poll(async () => (await lastStatus(reader.page))?.running ?? [], { timeout: 180_000 }).toContain(0);
+ });
+ 
+ test('the first batch finishes and its translated page is shown', async () => {
+@@ -33,7 +34,7 @@ test('the first batch finishes and its translated page is shown', async () => {
+   });
+   await expect.poll(inked, { timeout: 30_000 }).toBeGreaterThan(500);
+   // The translation can be selected and copied: a text layer with CJK text covers the page.
+-  await expect.poll(() => slot.locator('.document-text-layer').evaluate(layer => /[4e00-9fff]/.test(layer.textContent || '')), { timeout: 30_000 }).toBe(true);
++  await expect.poll(() => slot.locator('.document-text-layer').evaluate(layer => /[一-鿿]/.test(layer.textContent || '')), { timeout: 30_000 }).toBe(true);
+   await expect(page.locator('.page-translation-progress-row').first()).toHaveText(/譯文 \d+%/);
+   await toggle(page, '原文');
+ });
+@@ -108,3 +109,15 @@ test('turning background translation off starts no new batch', async () => {
+   const started = await page.evaluate(since => (window as any).__pt.filter((s: any) => s.at > since && s.running.length).length, quietSince);
+   expect(started).toBe(0);
+ });
++
++test('Ctrl+F opens the full-text search with the cursor in the box, even from the chat box', async () => {
++  const { page } = reader;
++  await page.locator('textarea').first().click();
++  await page.keyboard.press('Control+F');
++  const box = page.locator('.reader-navigation-search input');
++  await expect(box).toBeFocused();
++  await box.fill('Attention');
++  await expect(page.locator('.reader-search-results li')).toHaveCount(12, { timeout: 15_000 });
++  await page.keyboard.press('Escape');
++  await expect(page.locator('[data-testid="reader-navigation"]')).toBeHidden();
++});
+\ No newline at end of file
+diff --git a/outputs/client/src/components/DocumentReader.tsx b/outputs/client/src/components/DocumentReader.tsx
+index 5bf9338..f7ce8fc 100644
+--- a/outputs/client/src/components/DocumentReader.tsx
++++ b/outputs/client/src/components/DocumentReader.tsx
+@@ -32,6 +32,7 @@ import { readerPageAtFocus } from '../domain/reader-navigation';
+ import type { OutlineEntry, SearchFocus, SearchHit } from '../domain/reader-navigation';
+ import { ReaderToolbar } from './ReaderToolbar';
+ import { ReaderNavigation } from './ReaderNavigation';
++import { useFindShortcut } from './useFindShortcut';
+ import { PdfAnnotatedPage } from './PdfAnnotatedPage';
+ import { AnnotatedAnswer } from './AnnotatedAnswer';
+ import type { AnnotatedAnswerProps } from './AnnotatedAnswer';
+@@ -81,6 +82,7 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, modelLabel, on
+   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null), [loading, setLoading] = useState(source.kind === 'pdf');
+   const [fileError, setFileError] = useState(''), [availableWidth, setAvailableWidth] = useState(700);
+   const [navigationOpen, setNavigationOpen] = useState(false), [narrow, setNarrow] = useState(false);
++  const [findRequest, setFindRequest] = useState<{ id: number; text: string } | null>(null);
+   const [figureSelecting, setFigureSelecting] = useState(false), [figureStacked, setFigureStacked] = useState(false);
+   const [figureDocked, setFigureDocked] = useState(true);
+   const openedFigure = annotationProps.annotations.find(annotation => annotation.id === annotationProps.openAnnotationId && annotation.figure && annotation.deletedAt === undefined);
+@@ -95,6 +97,7 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, modelLabel, on
+   const [search, setSearch] = useState<SearchFocus | null>(null), [navigationRevision, setNavigationRevision] = useState(0);
+   const queue = useMemo(() => pdf ? pdfRenderQueue(pdf) : new PdfRenderQueue(), [pdf]);
+   const rootRef = useRef<HTMLElement>(null), viewportRef = useRef<HTMLDivElement>(null), textRef = useRef<HTMLElement>(null);
++  useFindShortcut(rootRef, text => { setNavigationOpen(true); setFindRequest(request => ({ id: (request?.id ?? 0) + 1, text })); });
+   const toggleFigure = useCallback(() => { setFigureSelecting(value => !value); annotationProps.onOpen(null); }, [annotationProps.onOpen]);
+   useEffect(() => {
+     if (!pdf || view !== 'original' || !onFigureAsk || annotationProps.disabled || !onOriginalPage) return;
+@@ -439,7 +442,7 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, modelLabel, on
+     <ReaderToolbar toolsSlot={toolsSlot} figureSelecting={figureSelecting} onToggleFigure={pdf && onFigureAsk && onOriginalPage ? toggleFigure : undefined} onReturnFromLink={linkHistory.length ? returnFromLink : undefined} contextMode={contextMode} onContextMode={onContextMode} relevantContext={usesRelevantContext(source, contextMode)} onOpenFile={onOpenFile} name={source.name} kind={source.kind} pageCount={source.pages.length} pageIndex={pageIndex} pageInput={pageInput} pageInputRef={pageInputRef} onPageInput={setPageInput} onCommitPage={commitPage} onPage={selectPage} zoom={zoom} onZoom={changeZoom} view={view} onView={switchView} translation={pageTranslation && ptHash ? { view: ptView, status: pageStatus(ptStatus, pageIndex), background, progress: ptProgress, onView: changeView, onRetry: () => { void pageTranslation.retry(ptHash, pageIndex).catch(() => {}); }, onRetranslate: all => { void pageTranslation.retranslate(ptHash, pageIndex, all).catch(() => {}); }, onBackground: value => { setBackground(value); saveBackgroundTranslation(value); } } : undefined} layout={layout} onLayout={switchLayout} appearance={appearance} onAppearance={value => { setCompareOriginal(false); setAppearance(value); }} saved={appearanceSaved && positionSaved} compareOriginal={compareOriginal} onCompareOriginal={() => setCompareOriginal(value => !value)} navigationOpen={navigationOpen} onToggleNavigation={() => setNavigationOpen(value => !value)} onClose={() => { flush(); onClose(); }} modelLabel={modelLabel} onOpenModelSettings={onOpenModelSettings} onBackup={onBackup} />
+     {figureSelecting && <div className="figure-selection-hint" role="status">{t('框选整图，随后可画圈提问；按 Esc 或 Ctrl+Alt+A 取消。')}</div>}
+     <div className="document-reader-body">
+-      <ReaderNavigation open={navigationOpen} source={source} annotations={annotationProps.annotations} pageIndex={pageIndex} outline={outline} outlineLoading={loading || outlineLoading} outlineError={outlineError || Boolean(fileError)} outlineTruncated={outlineTruncated} onClose={() => setNavigationOpen(false)} onPage={selectPage} onSearch={selectSearch} onClearSearch={clearSearch} onAnnotation={selectAnnotation} />
++      <ReaderNavigation open={navigationOpen} source={source} annotations={annotationProps.annotations} pageIndex={pageIndex} outline={outline} outlineLoading={loading || outlineLoading} outlineError={outlineError || Boolean(fileError)} outlineTruncated={outlineTruncated} onClose={() => setNavigationOpen(false)} onPage={selectPage} onSearch={selectSearch} onClearSearch={clearSearch} onAnnotation={selectAnnotation} findRequest={findRequest} />
+       <div ref={viewportRef} className={`document-reader-viewport ${view === 'text' ? 'document-reader-text-viewport' : ''}`} onScroll={scroll}>
+         {!hasText && !continuous && <p className="document-reader-warning">{t("这一页没有可提取的文字，可框选图片提问；暂不自动识别文字。")}</p>}
+         {view === 'original' && loading && <div className="document-reader-empty" role="status">{t("正在打开 PDF…")}</div>}
+diff --git a/outputs/client/src/components/EbookReader.tsx b/outputs/client/src/components/EbookReader.tsx
+index 0aa4193..5c0021d 100644
+--- a/outputs/client/src/components/EbookReader.tsx
++++ b/outputs/client/src/components/EbookReader.tsx
+@@ -7,6 +7,8 @@ import type { DocumentReaderProps } from './DocumentReader';
+ import { AnnotatedAnswer } from './AnnotatedAnswer';
+ import { ReaderToolbar } from './ReaderToolbar';
+ import { ReaderNavigation } from './ReaderNavigation';
++import { useFindShortcut } from './useFindShortcut';
++import { findPrefill, isFindShortcut } from '../domain/reader-navigation';
+ import { getDocumentBytes } from '../adapters/storage';
+ import { openEbook, type EbookSession, type EbookChapter, type EbookDestination } from '../adapters/ebooks';
+ import { bindEbookZoom, type EbookZoomController } from '../adapters/ebook-zoom';
+@@ -58,8 +60,12 @@ export default function EbookReader(props: DocumentReaderProps) {
+   const [frameDoc, setFrameDoc] = useState<Document | null>(null), [error, setError] = useState(''), [loading, setLoading] = useState(true);
+   const [outline, setOutline] = useState<OutlineEntry[]>([]), [outlineError, setOutlineError] = useState(false);
+   const [navigationOpen, setNavigationOpen] = useState(false);
++  const [findRequest, setFindRequest] = useState<{ id: number; text: string } | null>(null);
+   const [narrow, setNarrow] = useState(false);
+   const rootRef = useRef<HTMLElement>(null);
++  const openFind = (text: string) => { setNavigationOpen(true); setFindRequest(request => ({ id: (request?.id ?? 0) + 1, text })); };
++  const findRef = useRef(openFind); findRef.current = openFind;
++  useFindShortcut(rootRef, openFind);
+   const [appearance, setAppearance] = useState(loadReaderAppearance), [saved, setSaved] = useState(true), [compare, setCompare] = useState(false);
+   const [typography, setTypography] = useState(() => loadEbookTypography(source.id));
+   const typographyRef = useRef(typography); typographyRef.current = typography;
+@@ -178,6 +184,8 @@ export default function EbookReader(props: DocumentReaderProps) {
+     };
+     const key = (event: KeyboardEvent) => {
+       if (event.key === 'Escape') document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
++      // Keys typed in the chapter frame never reach the window's own Ctrl+F handler.
++      if (isFindShortcut(event)) { event.preventDefault(); findRef.current(findPrefill(frameDoc.getSelection()?.toString() ?? '')); }
+     };
+     let frameWidth = frameRef.current?.clientWidth;
+     const resize = new ResizeObserver(() => {
+@@ -243,7 +251,7 @@ export default function EbookReader(props: DocumentReaderProps) {
+   return <section ref={rootRef} className="document-reader ebook-reader" style={palette} data-reader-focused={props.focused} data-reader-dark={colorLuminance(paper) < .179} data-reader-narrow={narrow}>
+     <ReaderToolbar {...props} kind={source.kind} name={source.name} pageCount={source.pages.length} pageIndex={chapterIndex} pageInput={pageInput} pageInputRef={pageInputRef} onPageInput={setPageInput} onCommitPage={() => { const n = Number(pageInput); if (Number.isInteger(n) && n >= 1 && n <= source.pages.length) jump(n - 1); else setPageInput(String(chapterIndex + 1)); }} onPage={index => jump(index)} zoom={zoom} onZoom={value => zoomController.current?.set(value)} view="original" onView={() => {}} layout="paged" onLayout={() => {}} appearance={appearance} onAppearance={value => { setAppearance(value); setSaved(saveReaderAppearance(value)); }} saved={saved} compareOriginal={compare} onCompareOriginal={() => setCompare(value => !value)} navigationOpen={navigationOpen} onToggleNavigation={() => setNavigationOpen(value => !value)} relevantContext={usesRelevantContext(source, props.contextMode)} onReturnFromLink={returnTo ? () => { jump(returnTo.chapter, returnTo); setReturnTo(null); } : undefined} typography={typography} onTypography={updateTypography} />
+     <div className="document-reader-body">
+-      <ReaderNavigation open={navigationOpen} source={source} annotations={props.annotations} pageIndex={chapterIndex} outline={outline.length ? outline : source.pages.map((page, index) => ({ key: page.messageId, title: page.title || t('第 {0} 章', [index + 1]), depth: 0, pageIndex: index }))} outlineLoading={!book && loading} outlineError={outlineError} outlineTruncated={outline.length >= 1000} onClose={() => setNavigationOpen(false)} onPage={index => jump(index)} onOutline={entry => { if (entry.href) void followLink(entry.href, true); else if (entry.pageIndex !== null) jump(entry.pageIndex); }} onSearch={(hit, query) => { if (hit.pageIndex !== chapterIndex) jump(hit.pageIndex); setSearch({ hit, query }); }} onClearSearch={() => setSearch(null)} onAnnotation={selectNote} />
++      <ReaderNavigation open={navigationOpen} source={source} annotations={props.annotations} pageIndex={chapterIndex} outline={outline.length ? outline : source.pages.map((page, index) => ({ key: page.messageId, title: page.title || t('第 {0} 章', [index + 1]), depth: 0, pageIndex: index }))} outlineLoading={!book && loading} outlineError={outlineError} outlineTruncated={outline.length >= 1000} onClose={() => setNavigationOpen(false)} onPage={index => jump(index)} onOutline={entry => { if (entry.href) void followLink(entry.href, true); else if (entry.pageIndex !== null) jump(entry.pageIndex); }} onSearch={(hit, query) => { if (hit.pageIndex !== chapterIndex) jump(hit.pageIndex); setSearch({ hit, query }); }} onClearSearch={() => setSearch(null)} onAnnotation={selectNote} findRequest={findRequest} />
+       <div className="ebook-content" style={{ background: paper }}>
+         {(loading || error) && <div className="document-reader-empty" role="status">{t(error || '正在读取电子书…')}</div>}
+         {chapter && page && !error && <iframe key={chapterIndex} ref={frameRef} title={t('电子书正文')} className="ebook-frame" sandbox="allow-same-origin" referrerPolicy="no-referrer" srcDoc={srcDoc} style={{ background: paper }} onLoad={event => { const doc = event.currentTarget.contentDocument; if (doc?.getElementById('ebook-mount')) { doc.documentElement.lang = chapter.lang; doc.documentElement.className = chapter.htmlClass; doc.body.className = chapter.bodyClass; doc.body.dir = chapter.dir; setFrameDoc(doc); } }} />}
+diff --git a/outputs/client/src/components/ReaderNavigation.tsx b/outputs/client/src/components/ReaderNavigation.tsx
+index 597613f..05608d3 100644
+--- a/outputs/client/src/components/ReaderNavigation.tsx
++++ b/outputs/client/src/components/ReaderNavigation.tsx
+@@ -13,9 +13,11 @@ interface Props {
+   outline: OutlineEntry[]; outlineLoading: boolean; outlineError: boolean; outlineTruncated: boolean;
+   onClose: () => void; onPage: (pageIndex: number) => void; onSearch: (hit: SearchHit, query: string) => void;
+   onClearSearch: () => void; onAnnotation: (id: string, pageIndex: number) => void;
++  /** Ctrl+F: each new id switches to search and focuses the box, filled with `text` when given. */
++  findRequest?: { id: number; text: string } | null;
+ }
+ 
+-export function ReaderNavigation({ open, source, annotations, pageIndex, outline, outlineLoading, outlineError, outlineTruncated, onOutline, onClose, onPage, onSearch, onClearSearch, onAnnotation }: Props) {
++export function ReaderNavigation({ open, source, annotations, pageIndex, outline, outlineLoading, outlineError, outlineTruncated, onOutline, onClose, onPage, onSearch, onClearSearch, onAnnotation, findRequest }: Props) {
+   useLocale();
+   const id = useId();
+   const ebook = ['epub', 'mobi', 'azw3'].includes(source.kind);
+@@ -28,6 +30,16 @@ export function ReaderNavigation({ open, source, annotations, pageIndex, outline
+   const index = useRef<{ pages: DocumentAttachment['pages']; value: ReturnType<typeof buildDocumentSearch> } | null>(null);
+   const [result, setResult] = useState<{ hits: SearchHit[]; count: number }>({ hits: [], count: 0 });
+   const [searchBusy, setSearchBusy] = useState(false), [completedQuery, setCompletedQuery] = useState('');
++  const searchInput = useRef<HTMLInputElement>(null), focusSearch = useRef(false);
++  useEffect(() => {
++    if (!findRequest) return;
++    setTab('search'); focusSearch.current = true;
++    if (findRequest.text) { setQuery(findRequest.text); setSelectedHit(null); onClearSearch(); }
++  }, [findRequest?.id]);
++  useEffect(() => {
++    if (!focusSearch.current || !open || tab !== 'search' || !searchInput.current) return;
++    focusSearch.current = false; searchInput.current.focus(); searchInput.current.select();
++  });
+   useEffect(() => { if (!open || tab !== 'search') index.current?.value.cache.clear(); }, [open, tab]);
+   useEffect(() => { const timer = setTimeout(() => setSettledQuery(query), 160); return () => clearTimeout(timer); }, [query]);
+   useEffect(() => {
+@@ -69,7 +81,7 @@ export function ReaderNavigation({ open, source, annotations, pageIndex, outline
+         {outlineTruncated && <p className="reader-navigation-help">{t("目录较长，已列出前 1000 项。")}</p>}
+       </>}
+       {tab === 'search' && <>
+-        <label className="reader-navigation-search"><Search size={15} aria-hidden="true" /><input aria-label={t("搜索本文件全文")} placeholder={t("搜索本文件全文…")} maxLength={200} value={query} onChange={event => { setQuery(event.target.value); setSelectedHit(null); onClearSearch(); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); stepHit(event.shiftKey ? -1 : 1); } }} /></label>
++        <label className="reader-navigation-search"><Search size={15} aria-hidden="true" /><input ref={searchInput} aria-label={t("搜索本文件全文")} placeholder={t("搜索本文件全文…")} maxLength={200} value={query} onChange={event => { setQuery(event.target.value); setSelectedHit(null); onClearSearch(); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); stepHit(event.shiftKey ? -1 : 1); } }} /></label>
+         <p className="reader-navigation-help">{t("在本机搜索全部提取文字，忽略大小写、空白和断词连字符。扫描页需先有可提取文字。")}</p>
+         <div className="reader-search-count" aria-live="polite"><span>{searching ? t("正在搜索…") : query.trim() ? t("找到 {0} 处{1}", [result.count, current >= 0 ? ` · 当前 ${current + 1}` : '']) : t("输入关键词定位原文")}</span><div><button type="button" className="document-icon-button" aria-label={t("上一个搜索结果")} disabled={!result.hits.length || searching} onClick={() => stepHit(-1)}><ChevronUp size={16} /></button><button type="button" className="document-icon-button" aria-label={t("下一个搜索结果")} disabled={!result.hits.length || searching} onClick={() => stepHit(1)}><ChevronDown size={16} /></button></div></div>
+         {!searching && <ol className="reader-search-results">{result.hits.map(hit => <li key={hit.key}><button type="button" aria-current={hit.key === selectedHit ? 'location' : undefined} onClick={() => chooseHit(hit)}><small>{t(ebook ? "第 {0} 章" : "第 {0} 页", [hit.pageNumber])}</small><span>{hit.before}<mark>{hit.quote}</mark>{hit.after}</span></button></li>)}</ol>}
+diff --git a/outputs/client/src/components/useFindShortcut.ts b/outputs/client/src/components/useFindShortcut.ts
+new file mode 100644
+index 0000000..c4de3ac
+--- /dev/null
++++ b/outputs/client/src/components/useFindShortcut.ts
+@@ -0,0 +1,20 @@
++import { useEffect, useRef, type RefObject } from 'react';
++import { isFindShortcut, findPrefill } from '../domain/reader-navigation';
++
++/**
++ * Ctrl+F (Cmd+F) opens the reader's own full-text search; Electron has no find bar.
++ * Works from anywhere in the window, chat box included, while this reader is on screen.
++ */
++export function useFindShortcut(rootRef: RefObject<HTMLElement | null>, onFind: (prefill: string) => void) {
++  const onFindRef = useRef(onFind); onFindRef.current = onFind;
++  useEffect(() => {
++    const keydown = (event: KeyboardEvent) => {
++      if (event.defaultPrevented || !isFindShortcut(event)) return;
++      if (document.querySelector('dialog[open]') || !rootRef.current?.getClientRects().length) return;
++      event.preventDefault();
++      onFindRef.current(findPrefill(window.getSelection()?.toString() ?? ''));
++    };
++    document.addEventListener('keydown', keydown);
++    return () => document.removeEventListener('keydown', keydown);
++  }, [rootRef]);
++}
+diff --git a/outputs/client/src/domain/reader-navigation.ts b/outputs/client/src/domain/reader-navigation.ts
+index 1a89a93..7bde2d5 100644
+--- a/outputs/client/src/domain/reader-navigation.ts
++++ b/outputs/client/src/domain/reader-navigation.ts
+@@ -102,3 +102,16 @@ export function readerPageAtFocus(count: number, rectAt: (index: number) => { to
+   const current = rectAt(low), previous = rectAt(low - 1);
+   return current.top <= focus || Math.abs(current.top - focus) < Math.abs(previous.bottom - focus) ? low : low - 1;
+ }
++
++export interface ShortcutKey { code: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean; repeat?: boolean; isComposing?: boolean }
++
++/** Ctrl+F, or Cmd+F on macOS; physical key, so it also works with a non-Latin input method. */
++export function isFindShortcut(event: ShortcutKey) {
++  return event.code === 'KeyF' && (event.ctrlKey !== event.metaKey) && !event.altKey && !event.shiftKey && !event.repeat && !event.isComposing;
++}
++
++/** Selected text becomes the search query, as in a browser; long or multi-line selections do not. */
++export function findPrefill(selection: string) {
++  const text = selection.trim();
++  return text && text.length <= 200 && !/[\r\n]/.test(text) ? text : '';
++}
+diff --git a/outputs/client/tests/page-translation-store.test.ts b/outputs/client/tests/page-translation-store.test.ts
+index c8b4890..369703c 100644
+--- a/outputs/client/tests/page-translation-store.test.ts
++++ b/outputs/client/tests/page-translation-store.test.ts
+@@ -148,3 +148,33 @@ test('a batch made before paragraphs were recorded has none', async () => {
+     assert.equal(await store.readParagraphs(hash, 0), null);
+   } finally { dir.close(); }
+ });
++
++test('index reads and writes wait out a short EPERM / EBUSY instead of failing the batch', async () => {
++  const { retryBusy } = require('../desktop/page-translation-store.cjs');
++  const waits: number[] = [];
++  const wait = async (attempt: number) => { waits.push(attempt); };
++  let calls = 0;
++  const flaky = async () => { if (++calls < 3) throw Object.assign(new Error('busy'), { code: calls === 1 ? 'EPERM' : 'EBUSY' }); return 'ok'; };
++  assert.equal(await retryBusy(flaky, { wait }), 'ok');
++  assert.deepEqual(waits, [0, 1]);
++  let missing = 0;
++  await assert.rejects(retryBusy(async () => { missing++; throw Object.assign(new Error('gone'), { code: 'ENOENT' }); }, { wait }), /gone/);
++  assert.equal(missing, 1, 'other errors are not retried');
++  let stuck = 0;
++  await assert.rejects(retryBusy(async () => { stuck++; throw Object.assign(new Error('locked'), { code: 'EPERM' }); }, { attempts: 4, wait }), /locked/);
++  assert.equal(stuck, 4, 'gives up after the last attempt');
++});
++
++test('reading the index while batches are recorded never fails on Windows', async () => {
++  const dir = folder();
++  try {
++    const store = createPageTranslationStore({ directory: dir.directory, limitBytes: 1e9 });
++    await store.open(hash, source);
++    writeFileSync(join(dir.directory, hash, 'batch-1-1.pdf'), 'x');
++    const writes = Array.from({ length: 30 }, (_, i) => store.recordFailure(hash, [i + 10]));
++    const reads = Array.from({ length: 60 }, () => store.readPage(hash, 0));
++    await Promise.all([...writes, ...reads, store.prune(hash)]);
++    await store.recordBatch(hash, [0], join(dir.directory, hash, 'batch-1-1.pdf'));
++    assert.equal((await store.readPage(hash, 0))?.pageNumber, 1);
++  } finally { dir.close(); }
++});
+diff --git a/outputs/client/tests/page-translation.test.ts b/outputs/client/tests/page-translation.test.ts
+index 217f135..c0d80c7 100644
+--- a/outputs/client/tests/page-translation.test.ts
++++ b/outputs/client/tests/page-translation.test.ts
+@@ -284,6 +284,71 @@ test('pages that failed in an earlier session are tried again', async () => {
+   assert.deepEqual(h.requests()[0].pages, [0, 1, 2]);
+ });
+ 
++test('pages that failed in this session are not translated again when the document is reopened', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  await h.worker().reply({ id: h.requests()[0].id, ok: false, error: 'broken page', cancelled: false });
++  await h.worker().reply({ id: last(h.requests()).id, ok: true });
++  await h.controller.open(B, new Uint8Array(), 10);
++  h.controller.setPage(B, 0, { auto: true }); await settle();
++  await h.worker().reply({ id: last(h.requests()).id, ok: true });
++  await h.controller.open(A, new Uint8Array(), 92);
++  const before = h.requests().length;
++  h.controller.setPage(A, 0, { auto: true }); await settle();
++  // B's next batch was running: switching cancels it.
++  await h.worker().reply({ id: last(h.requests()).id, ok: false, cancelled: true });
++  assert.ok(!h.requests().slice(before).some(r => r.pages.includes(0)), 'pages 1-3 stay failed');
++  assert.deepEqual(last(h.statuses).failed, [0, 1, 2]);
++  h.controller.retry(A, 0); await settle();
++  assert.deepEqual(last(h.requests()).pages, [0]);
++});
++
++test('after the worker stopped, turning pages in the translated view does not start Python again', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: false });
++  await ready(h); await h.worker().exit();
++  h.controller.kick(); await ready(h); await h.worker().exit();
++  assert.equal(last(h.statuses).stopped, true);
++  for (const page of [1, 2, 3]) h.controller.setPage(A, page, { auto: false });
++  await settle();
++  assert.equal(h.workers.length, 2);
++  assert.deepEqual(last(h.statuses).queued, []);
++  assert.equal(last(h.logs.filter(([e]) => e === 'page-translation-waiting'))[1].reason, 'stopped');
++  h.controller.retry(A, 3); await ready(h);
++  assert.equal(h.workers.length, 3);
++  assert.deepEqual(last(h.requests()).pages, [3]);
++  await h.worker().reply({ id: last(h.requests()).id, ok: true });
++  assert.equal(last(h.statuses).stopped, false, 'a retry that works resumes normal translation');
++  h.controller.setPage(A, 4, { auto: false }); await settle();
++  assert.deepEqual(last(h.requests()).pages, [4]);
++});
++
++test('a retry that crashes again does not keep respawning on later page turns', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: false });
++  await ready(h); await h.worker().exit();
++  h.controller.kick(); await ready(h); await h.worker().exit();
++  h.controller.retry(A, 0); await ready(h); await h.worker().exit();
++  h.controller.setPage(A, 0, { auto: false }); h.controller.kick(); await settle();
++  assert.equal(h.workers.length, 3);
++});
++
++test('startup.log records each opened document and whether background translation is on', async () => {
++  const store = memoryStore({ [A]: [0, 1] });
++  await store.recordFailure(A, [5]);
++  const h = harness({ store });
++  await h.controller.open(A, new Uint8Array(), 92);
++  assert.deepEqual(h.logs.find(([e]) => e === 'page-translation-open')[1], { pages: 92, done: 2, earlierFailures: 1 });
++  h.controller.setPage(A, 0, { auto: false }); h.controller.setPage(A, 1, { auto: false }); h.controller.setPage(A, 1, { auto: true });
++  assert.deepEqual(h.logs.filter(([e]) => e === 'page-translation-mode').map(([, d]) => d.auto), [false, true]);
++  h.controller.setPage(B, 0, { auto: true });
++  assert.ok(h.logs.some(([e]) => e === 'page-translation-unknown-document'));
++});
++
+ test('a page whose translated file is gone is translated again instead of staying empty', async () => {
+   const store = memoryStore({ [A]: [0, 1, 2] });
+   store.readPage = async () => null;
+diff --git a/outputs/client/tests/reader-navigation.test.ts b/outputs/client/tests/reader-navigation.test.ts
+index 259e90c..a085ac0 100644
+--- a/outputs/client/tests/reader-navigation.test.ts
++++ b/outputs/client/tests/reader-navigation.test.ts
+@@ -122,3 +122,14 @@ test('批注导航在高亮未绘制时直接恢复原文范围，歧义或损
+     assert.equal(readerAnnotationRange(container, anchor), null);
+   } finally { if (previous) Object.defineProperty(globalThis, 'NodeFilter', previous); else Reflect.deleteProperty(globalThis, 'NodeFilter'); }
+ });
++
++test('Ctrl+F or Cmd+F opens the reader search; other combinations and IME composition do not', async () => {
++  const { isFindShortcut, findPrefill } = await import('../src/domain/reader-navigation');
++  const key = (over: object) => ({ code: 'KeyF', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, ...over });
++  assert.equal(isFindShortcut(key({})), true);
++  assert.equal(isFindShortcut(key({ ctrlKey: false, metaKey: true })), true);
++  for (const over of [{ shiftKey: true }, { altKey: true }, { ctrlKey: false }, { metaKey: true }, { code: 'KeyG' }, { repeat: true }, { isComposing: true }]) assert.equal(isFindShortcut(key(over)), false, JSON.stringify(over));
++  assert.equal(findPrefill('  BMC  '), 'BMC');
++  assert.equal(findPrefill('two\nlines'), '');
++  assert.equal(findPrefill('x'.repeat(201)), '');
++});
+\ No newline at end of file
+-- 
+2.56.0.windows.4
+

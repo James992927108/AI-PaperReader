@@ -2,29 +2,29 @@
 
 程式碼在 `src\eatastar\outputs\client`，worker 在 `scripts\pdf2zh-worker.py`。
 
-## 待處理（v1.6.0 review 的 Minor，都不影響正常使用）
+## 待觀察
 
-- [ ] **一定失敗的頁會在切換文件時重跑**：M2 改成每次開啟都清掉 failed；在兩篇論文間來回切換時，同一個壞頁每次都重翻一批。改成「每份文件每個 app session 只重試一次」，`store.recordFailure` 存的資料也才有用處 — `desktop/page-translation.cjs` `open()`
-- [ ] **翻譯程式停掉後仍會重開**：`stopped` 之後，譯文模式＋背景翻譯關閉時的 `wanted` 頁不受限制，每翻一頁就再開一次 Python；應該只有按「重試」才繞過 — `pump()`
-- [ ] **讀 index 與寫 index 撞在一起**：`readPage`／`prune` 不經過佇列，Windows 上 rename 覆蓋正在讀的 `index.json` 可能 EPERM，那批會被重翻；`writeIndex` 遇到 EPERM／EBUSY 短暫重試 — `page-translation-store.cjs`
-- [ ] **E2E 暫存資料夾不會清**：`src\eatastar\work\e2e\profile-*` 每次執行都累積；而且在開發機上，fixture 的譯文會寫進本機的 pdf2zh 翻譯快取（開發機設定沒有 `home`）— `e2e/app.ts`
-- [ ] **E2E 第一項寫死批次 [0,1,2]**：批次大小一改就會壞，改成「包含第 1 頁」
+- [ ] **背景翻譯偶爾沒有啟動**：搬移後的前兩次啟動，worker 完全沒被開起來，之後無法重現（11/30 的 `startup.log` 每次都正常啟動）。v1.8.0 補上原本看不到的路徑：開啟文件失敗或被拒（`page-translation-open-failed`／`-open-rejected`，例如 PDF 超過 150 MB）、文件沒開成功就換頁（`-unknown-document`）、這份文件是否開背景翻譯（`page-translation-open`、`-mode`；判斷為非英文的文件不會自動翻）。加上原有的 `page-translation-waiting`（`busy`／`hidden`／`starting`／`stopped`／`gpu`），再發生時看 `data\MarginChat\logs\startup.log` 就知道停在哪一步
 
-## 待處理（2026-11-30 需求）
+## 已完成（v1.8.0）
+
+- [x] **Ctrl+F 搜尋全文**：開啟「文件導覽」的搜尋分頁並把游標放進搜尋框；有選取文字時直接帶入（電子書章節內也可以）。只搜原文，不搜譯文 — `useFindShortcut.ts`、`ReaderNavigation` 的 `findRequest`
+- [x] **同一 session 失敗的頁不再重跑**：重開文件時保留這次 session 的失敗頁；前一次 session 的失敗頁仍會再試一次 — `page-translation.cjs` `open()`
+- [x] **翻譯程式停掉後不再重開**：連續兩次當掉後，只有「重試」「重新翻譯」會再開 Python（一次點擊試一次）；重試成功就恢復自動翻譯 — `pump()`、`wantedPage`
+- [x] **index 讀寫撞在一起**：讀 `index.json` 與 rename 遇到 EPERM／EBUSY／EACCES 時短暫重試（最多 5 次），失敗時清掉暫存檔 — `page-translation-store.cjs` `retryBusy`
+- [x] **E2E 暫存資料夾**：每次執行先刪掉上次的 `profile-*`；fixture 的譯文寫到 `work\e2e\pdf2zh-cache`（`PDF2ZH_CACHE_DIR`，pdf2zh `cache.py`），不碰開發機的翻譯快取
+- [x] **E2E 第一項不寫死批次**：改成「第一批包含第 1 頁」；順便修正譯文文字層的中文檢查（原本的 regex 對任何數字都成立）
+- [x] **打包帶上術語表**：`pack-share.ps1` 把 `config\terms.txt` 放進程式包
+- 以上各項：client 單元 490/490、pdf2zh cache＋converter 32/32、worker 12/12、腳本測試全過；重建部署後 E2E 11/11
+
+## 已完成（v1.7.0）
 
 - [x] **表格內容翻譯**：版面模型的 `table` 區塊逐格翻譯（換行或寬間隔分格），數字格不送翻譯；以實際表格 PDF 驗證各格對齊原位
-- [x] **專業術語維持英文**：`pdf2zh	erms.py` 自動找縮寫、CamelCase、識別字、0x 數字，加上使用者術語表 `config	erms.txt`（改完下一批生效），在 prompt 明列保留；以實際 PDF 驗證 BMC、POST code、DXE 保留英文
+- [x] **專業術語維持英文**：`pdf2zh\terms.py` 自動找縮寫、CamelCase、識別字、0x 數字，加上使用者術語表 `config\terms.txt`（改完下一批生效），在 prompt 明列保留；以實際 PDF 驗證 BMC、POST code、DXE 保留英文
 - [x] **英文單字不被換行切斷**：pdf2zh 排版改成以單字為單位換行（原本「POST co／de」）
 - [x] **對照模式捲動**：未翻好的頁先顯示原文＋「尚未翻譯」，翻好後自動補上；段落快取
 - [x] **對照模式維持原排版**：原頁切成橫帶，每帶下方插入譯文；雙欄、圖旁段落、表格各欄的譯文留在原本的欄；以雙欄＋圖＋表的 PDF 實測
 - [x] **「閱讀設定」與「翻譯」合併**：開著文件時最上排只留「閱讀設定」（含翻譯區）
-
-## 待觀察
-
-- [ ] **背景翻譯偶爾沒有啟動**：搬移後的前兩次啟動，worker 完全沒被開起來，之後無法重現。v1.6.0 起 `data\MarginChat\logs\startup.log` 會記下原因（`page-translation-waiting` 的 `busy`／`hidden`／`starting`／`stopped`，以及 worker 啟動、就緒、結束的時間）；再發生時看這幾行就知道卡在哪裡
-
-## 已完成（v1.7.0）
-
 - [x] **目錄、條列頁的譯文排版**：目錄（點線＋頁碼）、編號、`-`、項目符號（文字或畫出來的小圓點／小方塊）每一行各自成段；項目符號固定在原位；縮排的下一項不再黏在上一行後面 — `src\pdfmathtranslate\pdf2zh\converter.py`、`pdfinterp.py`
 - [x] **目錄頁碼對齊右邊**：依譯文寬度重算點線數量
 - [x] **「名詞 - 說明」定義清單重疊**：PDF 先畫說明、後畫粗體名詞時，依位置排回閱讀順序；落在版面區塊邊緣外的首尾字母併回同一行，不再變成單獨的一兩個字母
@@ -40,7 +40,7 @@
 - [x] **聊天字體大小好調整**：輸入框下方 A−／A+，聊天區 Ctrl+滾輪；原本只在側欄「設定」裡
 - [x] **譯文顯示模式「對照」「點譯」**：切換改成「原文｜譯文｜對照｜點譯」。pdf2zh 每頁回報段落（原文、譯文、位置）→ worker 另存 `batch-a-b.json` → 主程序 `readParagraphs` → 對照（每段原文下接譯文，頁框內捲動）與點譯（原文排版，點段落在下方浮出譯文，Esc 關閉）
   - 限制：舊譯文沒有段落檔，要「重新翻譯：這一頁」；頁面有 CropBox 位移時點譯位置可能偏移。A 頁面上下、B 左右對照不做
-- [x] **重建前自動關 app**：`scriptsclose-eatastar.ps1` 跳通知，10 秒沒回應就正常關閉（不強制結束）
+- [x] **重建前自動關 app**：`scripts\close-eatastar.ps1` 跳通知，10 秒沒回應就正常關閉（不強制結束）
 - 以上各項：client 單元 478/478、pdf2zh converter 22/22、worker 12/12；重建部署後 E2E 10/10（翻譯 8、聊天字體、聊天）
 
 ## 已完成（v1.6.0）
