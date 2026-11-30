@@ -43,6 +43,17 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(self.calls[0]["thread"], 1)
         self.assertEqual(self.calls[0]["stream"], b"%PDF-SOURCE")
 
+    def test_paragraph_progress_is_reported_per_page_of_the_batch(self):
+        def fake(progress, **kwargs):
+            progress(0, 2); progress(1, 2); progress(2, 2)
+            progress(0, 5); progress(1, 5)
+            return b"MONO", b"DUAL"
+        Worker(translate=fake, out=self.messages.append, select=keep).handle(self.request(pages=[2, 3]))
+        reports = [m["progress"] for m in self.messages if "progress" in m]
+        self.assertEqual(reports[2], {"page": 0, "pages": 2, "done": 2, "total": 2})
+        self.assertEqual(reports[-1], {"page": 1, "pages": 2, "done": 1, "total": 5})
+        self.assertEqual(self.messages[-1], {"id": "a", "ok": True})
+
     def test_failure_is_reported_not_raised(self):
         def fake(**kwargs):
             raise RuntimeError("boom")

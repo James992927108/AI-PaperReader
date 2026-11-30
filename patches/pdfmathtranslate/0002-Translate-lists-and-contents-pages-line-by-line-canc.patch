@@ -1,0 +1,614 @@
+From 795c2f1e1271eeed2289469b51bb110256689723 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Mon, 30 Nov 2026 12:56:45 +0800
+Subject: [PATCH] Translate lists and contents pages line by line; cancel and
+ report per paragraph
+
+- A line break inside one layout box ends the paragraph when the line is a
+  table-of-contents entry (dot leaders + page number) or the next line starts
+  with an enumerator, "-" or a bullet (text glyph or a small drawn dot/square,
+  passed from pdfinterp). Bullets are anchored like formulas.
+- Lines drawn out of order (a bold term after its definition) are put back in
+  reading order; first/last letters outside or in a neighbouring layout box
+  join their line.
+- Table-of-contents leaders are refilled to the line width.
+- Cancellation is checked before every paragraph, not only per page.
+- translate_stream(paragraph_progress=...) reports (done, total) per page.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ pdf2zh/converter.py    | 241 ++++++++++++++++++++++++++++++++++++++---
+ pdf2zh/high_level.py   |   5 +
+ pdf2zh/pdfinterp.py    |  24 ++++
+ test/test_converter.py | 158 ++++++++++++++++++++++++++-
+ 4 files changed, 412 insertions(+), 16 deletions(-)
+
+diff --git a/pdf2zh/converter.py b/pdf2zh/converter.py
+index ff6dce83..e6e230a8 100644
+--- a/pdf2zh/converter.py
++++ b/pdf2zh/converter.py
+@@ -1,7 +1,10 @@
+ import concurrent.futures
+ import logging
++from asyncio import CancelledError
+ import re
++import threading
+ import unicodedata
++from collections import Counter
+ from time import perf_counter
+ from enum import Enum
+ from string import Template
+@@ -47,6 +50,152 @@ from pdf2zh.translator import (
+ 
+ log = logging.getLogger(__name__)
+ 
++# The layout model often puts a whole list or table of contents in one box, so
++# line breaks inside a box are not always soft wraps. Without these rules every
++# item is merged into one paragraph, translated as one string and re-flowed.
++
++# Bullet glyphs (Word's Symbol and Wingdings bullets extract as private-use code
++# points). Anchored in place like a formula, so the item text after them starts
++# its own paragraph and the bullet never reaches the translator.
++BULLETS = frozenset("•◦▪▫■□●○◆◇►▸‣⁃∙") | {"", "", "", "", ""}
++# Start of an enumerated item: "1.", "2)", "(3)", "a.", "iv)", "1.2", "1.2.3.", "-", "–".
++ENUMERATOR = re.compile(r"\s*(?:\(?(?:\d{1,3}|[a-z]|[ivx]{1,4})[.)]|\d{1,3}(?:\.\d{1,3})+\.?|[-–])\s")
++# A table-of-contents entry: dot leaders followed by a page number.
++TOC_ENTRY = re.compile(r"(?:\.{4,}|…{2,}|(?:\. ){3,}\.?)\s*[\w-]{1,8}\s*$")
++
++
++LEADER_ENTRY = re.compile(r"^(.*?)\s*(?:\.{2,}|…+)[\s.…]*?(\S+)\s*$")
++
++
++def fit_leaders(text: str, width: float, measure) -> str:
++    """A translated table-of-contents entry with as many leader dots as fill `width`.
++
++    The translation keeps the original number of dots, so a shorter title leaves the
++    page number in the middle of the line and a longer one pushes it past the margin.
++    """
++    match = LEADER_ENTRY.match(text)
++    if not match:
++        return text
++    title, number = match.group(1), match.group(2)
++    room = width - measure(f"{title} ") - measure(f" {number}")
++    dots = max(3, int(room / measure(".")))
++    return f"{title} {'.' * dots} {number}"
++
++
++def is_hard_break(line: str, next_line: str) -> bool:
++    """Whether a line break inside one layout box ends the paragraph."""
++    return bool(TOC_ENTRY.search(line) or ENUMERATOR.match(next_line))
++
++
++def has_drawn_bullet(marks: list, char: LTChar) -> bool:
++    """A drawn dot or square sits just left of `char`, on the same line."""
++    middle = (char.y0 + char.y1) / 2
++    for x0, y0, x1, y1 in marks:
++        if x1 <= char.x0 + 1 and char.x0 - x1 <= 3 * char.size and y0 - char.size / 2 <= middle <= y1 + char.size / 2:
++            return True
++    return False
++
++
++def _same_line(a: LTChar, b: LTChar) -> bool:
++    return abs(a.y0 - b.y0) <= 0.2 * max(a.size, b.size)
++
++
++def _touches(left: LTChar, right: LTChar) -> bool:
++    return -0.5 <= right.x0 - left.x1 <= 0.5 * max(left.size, right.size)
++
++
++def reading_order(objects: list, window: int = 64) -> list:
++    """`objects` with pieces of a text line put back in reading order.
++
++    Some exporters draw a bold term after the rest of its line, or finish a line after
++    drawing the next one. Paragraphs are built in stream order, so such a term would be
++    split off and typeset on top of its own definition. A run of characters that touches
++    an earlier run on the same baseline is moved next to it, but only across runs on other
++    lines, so superscripts and other columns keep their order.
++    """
++    runs: list[list] = []
++    for obj in objects:
++        last = runs[-1][-1] if runs else None
++        if isinstance(obj, LTChar) and isinstance(last, LTChar) and _same_line(last, obj) and obj.x0 >= last.x0:
++            runs[-1].append(obj)
++        else:
++            runs.append([obj])
++    ordered: list[list] = []
++    for run in runs:
++        first, end = run[0], run[-1]
++        position = len(ordered)
++        if isinstance(first, LTChar):
++            for j in range(len(ordered) - 1, max(-1, len(ordered) - 1 - window), -1):
++                other = ordered[j]
++                if not isinstance(other[0], LTChar) or not _same_line(other[0], first):
++                    continue
++                if _touches(end, other[0]):
++                    target = j
++                elif _touches(other[-1], first):
++                    target = j + 1
++                else:
++                    continue
++                between = [r[0] for r in ordered[target:] if r is not other]
++                if all(isinstance(c, LTChar) and abs(c.y0 - first.y0) > 0.8 * first.size for c in between):
++                    position = target
++                break
++        ordered.insert(position, run)
++    return [obj for run in ordered for obj in run]
++
++
++def snap_classes(chars: list, classes: list) -> list:
++    """Stray letters of a line piece take the layout box class of the rest of the piece.
++
++    Layout boxes are often a little narrower than the text, or overlap the next box, so a
++    line's first or last letters fall outside (class 1) or into a neighbouring box, and
++    would become a one-letter paragraph typeset over the line. A piece is a run of
++    touching characters on one baseline; at most two letters of another box are adopted.
++    """
++    result = list(classes)
++    start = 0
++    for i in range(1, len(chars) + 1):
++        if i < len(chars) and _same_line(chars[i - 1], chars[i]) and _touches(chars[i - 1], chars[i]):
++            continue
++        counts = Counter(c for c in result[start:i] if c >= 2)
++        if counts:
++            main, size = counts.most_common(1)[0]
++            strays = sum(counts.values()) - size
++            for k in range(start, i):
++                if result[k] == 1 or (result[k] >= 2 and strays <= 2 and size >= 6):
++                    result[k] = main
++        start = i
++    return result
++
++
++def peek_line(children: list, start: int, limit: int = 12) -> str:
++    """Text of the line beginning at children[start], with gaps as spaces, up to `limit` characters."""
++    text, prev = "", None
++    for child in children[start:]:
++        if not isinstance(child, LTChar):
++            continue
++        if prev is not None:
++            if child.x1 < prev.x0:
++                break
++            if child.x0 > prev.x1 + 1:
++                text += " "
++        text += child.get_text()
++        if len(text) >= limit:
++            break
++        prev = child
++    return text
++
++
++def is_bullet(children: list, index: int, prev: LTChar | None) -> bool:
++    """children[index] is a bullet: a bullet glyph, or a lone "o" (Word's second-level bullet) opening a line."""
++    child = children[index]
++    char = child.get_text()
++    if char in BULLETS:
++        return True
++    if char != "o" or (prev is not None and child.x1 >= prev.x0):
++        return False
++    following = peek_line(children, index, 2)
++    return len(following) == 2 and following[1] == " "
++
+ 
+ class PDFConverterEx(PDFConverter):
+     def __init__(
+@@ -62,6 +211,11 @@ class PDFConverterEx(PDFConverter):
+         x1, y1 = apply_matrix_pt(ctm, (x1, y1))
+         mediabox = (0, 0, abs(x0 - x1), abs(y0 - y1))
+         self.cur_item = LTPage(page.pageno, mediabox)
++        self.marks = []
++
++    def add_mark(self, bbox) -> None:
++        """A small drawn dot or square on this page (x0, y0, x1, y1), possibly a list bullet."""
++        self.marks.append(bbox)
+ 
+     def end_page(self, page):
+         # 重载返回指令流
+@@ -232,17 +386,25 @@ class TranslateConverter(PDFConverterEx):
+ 
+         ############################################################
+         # A. 原文档解析
+-        for child in ltpage:
++        children = reading_order(list(ltpage))
++        marks = getattr(self, "marks", [])
++        positions = [i for i, child in enumerate(children) if isinstance(child, LTChar)]
++        chars = [children[i] for i in positions]
++        char_class = {}
++        if chars:
++            layout = self.layout[ltpage.pageid]
++            # ltpage.height 可能是 fig 里面的高度，这里统一用 layout.shape
++            h, w = layout.shape
++            # 读取字符在 layout 中的类别
++            classes = snap_classes(chars, [layout[np.clip(int(c.y0), 0, h - 1), np.clip(int(c.x0), 0, w - 1)] for c in chars])
++            char_class = dict(zip(positions, classes))   # children index -> class
++        line: str = ""                  # 当前行已读入的文字
++        for index, child in enumerate(children):
+             if isinstance(child, LTChar):
+                 cur_v = False
+-                layout = self.layout[ltpage.pageid]
+-                # ltpage.height 可能是 fig 里面的高度，这里统一用 layout.shape
+-                h, w = layout.shape
+-                # 读取当前字符在 layout 中的类别
+-                cx, cy = np.clip(int(child.x0), 0, w - 1), np.clip(int(child.y0), 0, h - 1)
+-                cls = layout[cy, cx]
++                cls = char_class[index]
+                 # 锚定文档中 bullet 的位置
+-                if child.get_text() == "•":
++                if is_bullet(children, index, xt):
+                     cls = 0
+                 # 判定当前字符是否属于公式
+                 if (                                                                                        # 判定当前字符是否属于公式
+@@ -287,16 +449,27 @@ class TranslateConverter(PDFConverterEx):
+                         vfix = 0
+                 # 当前字符不属于公式或当前字符是公式的第一个字符
+                 if not vstk:
++                    hard = False
+                     if cls == xt_cls:               # 当前字符与前一个字符属于同一段落
+                         if child.x0 > xt.x1 + 1:    # 添加行内空格
+-                            sstk[-1] += " "
+-                        elif child.x1 < xt.x0:      # 添加换行空格并标记原文段落存在换行
+-                            sstk[-1] += " "
+-                            pstk[-1].brk = True
+-                    else:                           # 根据当前字符构建一个新的段落
++                            # A short line followed by an indented one also lands here.
++                            hard = child.y1 < xt.y0 and (is_hard_break(line, peek_line(children, index)) or has_drawn_bullet(marks, child))
++                            if not hard:
++                                sstk[-1] += " "
++                        elif child.x1 < xt.x0 or child.y1 < xt.y0:  # 换行（下一行也可能从上一行结尾的下方开始）
++                            hard = is_hard_break(line, peek_line(children, index)) or has_drawn_bullet(marks, child)
++                            if not hard:            # 添加换行空格并标记原文段落存在换行
++                                sstk[-1] += " "
++                                pstk[-1].brk = True
++                    if cls != xt_cls or hard:       # 根据当前字符构建一个新的段落
+                         sstk.append("")
+                         pstk.append(Paragraph(child.y0, child.x0, child.x0, child.x0, child.y0, child.y1, child.size, False))
++                if xt is None or cls != xt_cls or child.x1 < xt.x0:
++                    line = ""
++                line += child.get_text()
+                 if not cur_v:                                               # 文字入栈
++                    if not sstk[-1].strip() and child.get_text() != " ":    # Start at the first visible character, keeping the gap after a bullet.
++                        pstk[-1].x = pstk[-1].x0 = child.x0
+                     if (                                                    # 根据当前字符修正段落属性
+                         child.size > pstk[-1].size                          # 1. 当前字符比段落字体大
+                         or len(sstk[-1].strip()) == 1                       # 2. 当前字符为段落第二个文字（考虑首字母放大的情况）
+@@ -351,19 +524,45 @@ class TranslateConverter(PDFConverterEx):
+         # B. 段落翻译
+         log.debug("\n==========[SSTACK]==========\n")
+ 
++        def translatable(s: str) -> bool:
++            return bool(s.strip()) and not re.match(r"^\{v\d+\}$", s)  # 空白和公式不翻译
++
++        # Paragraph progress of this page for the caller; figures inside the page are not counted.
++        report = getattr(self, "on_progress", None) if isinstance(ltpage, LTPage) else None
++        progress = {"done": 0, "total": sum(translatable(s) for s in sstk)}
++        progress_lock = threading.Lock()
++        if report:
++            try:
++                report(0, progress["total"])
++            except Exception:
++                log.debug("progress report failed", exc_info=True)
++
+         @retry(wait=wait_fixed(1))
+         def worker(s: str):  # 多线程翻译
+-            if not s.strip() or re.match(r"^\{v\d+\}$", s):  # 空白和公式不翻译
++            if not translatable(s):
+                 return s
++            # Checked per paragraph, not only per page: a caller that cancels (for example to
++            # give the model to a chat answer) should not wait for the rest of the page.
++            event = getattr(self, "cancellation_event", None)
++            if event is not None and event.is_set():
++                raise CancelledError("task cancelled")
+             try:
+                 new = self.translator.translate(s)
+-                return new
+             except BaseException as e:
+                 if log.isEnabledFor(logging.DEBUG):
+                     log.exception(e)
+                 else:
+                     log.exception(e, exc_info=False)
+                 raise e
++            if report:
++                with progress_lock:
++                    progress["done"] += 1
++                    done = progress["done"]
++                try:
++                    report(done, progress["total"])
++                except Exception:  # Progress is informational; never retry a translation for it.
++                    log.debug("progress report failed", exc_info=True)
++            return new
+         if self.perf:
+             self.perf.add("paragraph_parse", perf_counter() - started)
+             started = perf_counter()
+@@ -402,6 +601,16 @@ class TranslateConverter(PDFConverterEx):
+         _x, _y = 0, 0
+         ops_list = []
+ 
++        def text_width(text: str, size: float) -> float:  # 与下方排版相同的字体选择
++            total = 0.0
++            for ch in text:
++                try:
++                    latin = self.fontmap["tiro"].to_unichr(ord(ch)) == ch
++                except Exception:
++                    latin = False
++                total += self.fontmap["tiro"].char_width(ord(ch)) * size if latin else self.noto.char_lengths(ch, size)[0]
++            return total
++
+         def gen_op_txt(font, size, x, y, rtxt):
+             return f"/{font} {size:f} Tf 1 0 0 1 {x:f} {y:f} Tm [<{rtxt}>] TJ "
+ 
+@@ -417,6 +626,8 @@ class TranslateConverter(PDFConverterEx):
+             height: float = pstk[id].y1 - pstk[id].y0   # 段落高度
+             size: float = pstk[id].size                 # 段落字体大小
+             brk: bool = pstk[id].brk                    # 段落换行标记
++            if TOC_ENTRY.search(sstk[id]):
++                new = fit_leaders(new, x1 - x, lambda text: text_width(text, size))
+             cstk: str = ""                              # 当前文字栈
+             fcur: str = None                            # 当前字体 ID
+             lidx = 0                                    # 记录换行次数
+diff --git a/pdf2zh/high_level.py b/pdf2zh/high_level.py
+index 9918877b..6b2e859a 100644
+--- a/pdf2zh/high_level.py
++++ b/pdf2zh/high_level.py
+@@ -98,6 +98,7 @@ def translate_patch(
+     ultrafast: bool = False,
+     perf=None,
+     text_items=None,
++    paragraph_progress=None,
+     **kwarg: Any,
+ ) -> None:
+     if ultrafast and not thread:
+@@ -122,6 +123,9 @@ def translate_patch(
+ 
+     assert device is not None
+     device.perf = perf
++    device.cancellation_event = cancellation_event
++    # Called as (done, total) for each page's paragraphs: (0, total) when a page starts.
++    device.on_progress = paragraph_progress
+     device.translator.no_cache = ultrafast and ignore_cache
+     obj_patch = {}
+     interpreter = PDFPageInterpreterEx(rsrcmgr, device, obj_patch)
+@@ -389,6 +393,7 @@ def translate_stream(
+     ignore_cache: bool = False,
+     ultrafast: bool = False,
+     perf=None,
++    paragraph_progress=None,
+     **kwarg: Any,
+ ):
+     if ultrafast and not thread:
+diff --git a/pdf2zh/pdfinterp.py b/pdf2zh/pdfinterp.py
+index 14b9b282..4a4bbe37 100644
+--- a/pdf2zh/pdfinterp.py
++++ b/pdf2zh/pdfinterp.py
+@@ -132,13 +132,34 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
+             self.curpath = []
+             return "n"
+         else:
++            self.report_mark()
+             self.curpath = []
+ 
++    def report_mark(self) -> None:
++        """Pass a small dot or square to the device: drawn list bullets look like this.
++
++        Paths are otherwise dropped here, so without it the converter cannot tell
++        that a line inside a text box starts a new list item.
++        """
++        add_mark = getattr(self.device, "add_mark", None)
++        points = [
++            apply_matrix_pt(self.ctm, (op[i], op[i + 1]))
++            for op in self.curpath
++            for i in range(1, len(op) - 1, 2)
++        ]
++        if add_mark is None or not points:
++            return
++        xs, ys = [p[0] for p in points], [p[1] for p in points]
++        w, h = max(xs) - min(xs), max(ys) - min(ys)
++        if 1 <= w <= 8 and 1 <= h <= 8 and 0.5 <= w / h <= 2:
++            add_mark((min(xs), min(ys), max(xs), max(ys)))
++
+     ############################################################
+     # 重载过滤非公式线条（F/B）
+     def do_f(self) -> None:
+         """Fill path using nonzero winding number rule"""
+         # self.device.paint_path(self.graphicstate, False, True, False, self.curpath)
++        self.report_mark()
+         self.curpath = []
+ 
+     def do_F(self) -> None:
+@@ -147,16 +168,19 @@ class PDFPageInterpreterEx(PDFPageInterpreter):
+     def do_f_a(self) -> None:
+         """Fill path using even-odd rule"""
+         # self.device.paint_path(self.graphicstate, False, True, True, self.curpath)
++        self.report_mark()
+         self.curpath = []
+ 
+     def do_B(self) -> None:
+         """Fill and stroke path using nonzero winding number rule"""
+         # self.device.paint_path(self.graphicstate, True, True, False, self.curpath)
++        self.report_mark()
+         self.curpath = []
+ 
+     def do_B_a(self) -> None:
+         """Fill and stroke path using even-odd rule"""
+         # self.device.paint_path(self.graphicstate, True, True, True, self.curpath)
++        self.report_mark()
+         self.curpath = []
+ 
+     ############################################################
+diff --git a/test/test_converter.py b/test/test_converter.py
+index dbab20af..a40a782d 100644
+--- a/test/test_converter.py
++++ b/test/test_converter.py
+@@ -2,7 +2,39 @@ import unittest
+ from unittest.mock import Mock, patch, MagicMock
+ from pdfminer.layout import LTPage, LTChar, LTLine
+ from pdfminer.pdfinterp import PDFResourceManager
+-from pdf2zh.converter import PDFConverterEx, TranslateConverter
++from pdf2zh.converter import PDFConverterEx, TranslateConverter, fit_leaders, is_hard_break, reading_order, snap_classes
++
++
++def glyphs(lines):
++    """Mock characters for [(x, y, text)], 6 pt per glyph, in the given order."""
++    result = []
++    for x, y, text in lines:
++        for i, char in enumerate(text):
++            glyph = Mock(spec=LTChar)
++            glyph.x0, glyph.x1 = x + 6 * i, x + 6 * i + 5
++            glyph.y0, glyph.y1 = y, y + 10
++            glyph.size, glyph.fontname, glyph.matrix = 10, "Helvetica", (1, 0, 0, 1, 0, 0)
++            glyph.cid = ord(char)
++            glyph.get_text.return_value = char
++            result.append(glyph)
++    return result
++
++
++def reading_order_texts(lines):
++    """Text of each original run, in the order reading_order puts them."""
++    chars = glyphs(lines)
++    owner, start = {}, 0
++    for index, (_, _, text) in enumerate(lines):
++        for char in chars[start:start + len(text)]:
++            owner[id(char)] = index
++        start += len(text)
++    result = []
++    for char in reading_order(chars):
++        index = owner[id(char)]
++        if not result or result[-1][0] != index:
++            result.append([index, ""])
++        result[-1][1] += char.get_text()
++    return [text for _, text in result]
+ 
+ 
+ class TestPDFConverterEx(unittest.TestCase):
+@@ -95,6 +127,130 @@ class TestTranslateConverter(unittest.TestCase):
+         result = self.converter.receive_layout(ltpage)
+         self.assertIsNotNone(result)
+ 
++    def _paragraphs(self, lines):
++        """Run part A of receive_layout over `lines` ([(x, y, text)], 6 pt per glyph) and return the paragraphs sent to translation."""
++        ltpage = LTPage(1, (0, 0, 600, 800))
++        for glyph in glyphs(lines):
++            ltpage.add(glyph)
++        layout = MagicMock()
++        layout.shape = (800, 600)
++        layout.__getitem__.return_value = 1  # one layout box for the whole page
++        self.converter.layout = {1: layout}
++        submitted = []
++        self.converter.translation_pool = Mock(submit=lambda _worker, s: submitted.append(s))
++        self.converter.translation_futures = []
++        self.converter.receive_layout(ltpage)
++        return [s.strip() for s in submitted if s.strip()]
++
++    def test_soft_wraps_stay_one_paragraph(self):
++        self.assertEqual(
++            self._paragraphs([(50, 700, "The guide covers the boot flow and the"), (50, 685, "power sequencing rules.")]),
++            ["The guide covers the boot flow and the power sequencing rules."],
++        )
++
++    def test_numbered_items_are_separate_paragraphs(self):
++        self.assertEqual(
++            self._paragraphs([(50, 700, "1. Download the image."), (50, 685, "2. Check the signature."), (50, 670, "3. Restart.")]),
++            ["1. Download the image.", "2. Check the signature.", "3. Restart."],
++        )
++
++    def test_toc_entries_are_separate_paragraphs(self):
++        self.assertEqual(
++            self._paragraphs([(50, 700, "1 Introduction ........ 2"), (50, 685, "Boot Flow ........ 3")]),
++            ["1 Introduction ........ 2", "Boot Flow ........ 3"],
++        )
++
++    def test_bullets_are_kept_out_of_the_text(self):
++        paragraphs = self._paragraphs([(50, 700, "▪ Drivers are verified."), (50, 685, "o Unsigned drivers are skipped.")])
++        self.assertEqual([p for p in paragraphs if not p.startswith("{v")], ["Drivers are verified.", "Unsigned drivers are skipped."])
++
++    def test_drawn_bullets_start_new_paragraphs(self):
++        self.converter.marks = [(40, 703, 43, 706), (40, 673, 43, 676)]  # 3 pt dots left of the 1st and 3rd lines
++        self.assertEqual(
++            self._paragraphs([(50, 700, "Two nodes in one chassis with"), (50, 685, "shared power."), (50, 670, "Front I/O.")]),
++            ["Two nodes in one chassis with shared power.", "Front I/O."],
++        )
++
++    def test_indented_item_after_a_short_line(self):
++        self.converter.marks = [(40, 703, 43, 706), (70, 688, 73, 691)]
++        self.assertEqual(self._paragraphs([(50, 700, "Storage"), (80, 685, "Two drives per node.")]), ["Storage", "Two drives per node."])
++
++    def test_item_starting_below_the_end_of_a_short_line(self):
++        self.converter.marks = [(40, 703, 43, 706), (60, 688, 63, 691)]
++        self.assertEqual(self._paragraphs([(50, 700, "Air cooling"), (68, 685, "By default.")]), ["Air cooling", "By default."])
++
++    def test_term_drawn_after_its_line_is_read_first(self):
++        # Stream order: rest of line 1, line 2, then the bold term that starts line 1.
++        paragraphs = self._paragraphs([(74, 700, " - a feature that is"), (50, 685, "committed to the platform."), (50, 700, "NUDD")])
++        self.assertEqual(paragraphs, ["NUDD - a feature that is committed to the platform."])
++
++    def test_superscripts_keep_their_place(self):
++        self.assertEqual(reading_order_texts([(50, 700, "x"), (56, 704, "2"), (62, 700, " is")]), ["x", "2", " is"])
++
++    def test_columns_on_the_same_baseline_keep_their_order(self):
++        self.assertEqual(reading_order_texts([(50, 700, "left"), (50, 685, "more"), (300, 700, "right")]), ["left", "more", "right"])
++
++    def test_letters_outside_the_box_join_their_line(self):
++        a, b, c = (Mock(spec=LTChar, x0=x, x1=x + 5, y0=700, y1=710, size=10) for x in (40, 46, 52))
++        self.assertEqual(snap_classes([a, b, c], [1, 3, 3]), [3, 3, 3])
++        self.assertEqual(snap_classes([a, b, c], [1, 3, 4]), [3, 3, 4])  # too short to merge two boxes
++        self.assertEqual(snap_classes([a, b, c], [0, 3, 1]), [0, 3, 3])
++        line = glyphs([(50, 700, "NUDD is to put")])
++        self.assertEqual(snap_classes(line, [16] + [18] * 13), [18] * 14)  # first letter in an overlapping box
++        self.assertEqual(snap_classes(line, [16] * 7 + [18] * 7), [16] * 7 + [18] * 7)
++
++    def test_leaders_fill_the_line(self):
++        measure = len  # one unit per character
++        self.assertEqual(fit_leaders("簡介 .................... 2", 12, measure), "簡介 ....... 2")  # 3 + 7 + 2 = 12
++        self.assertEqual(fit_leaders("很長的標題 .... 12", 8, measure), "很長的標題 ... 12")
++        self.assertEqual(fit_leaders("no leaders here", 30, measure), "no leaders here")
++
++    def test_paragraph_progress_of_a_page(self):
++        reports = []
++        self.converter.on_progress = lambda done, total: reports.append((done, total))
++        self.converter.translator.translate = Mock(side_effect=lambda s: s)
++        ltpage = LTPage(1, (0, 0, 600, 800))
++        for glyph in glyphs([(50, 700, "1. First."), (50, 685, "2. Second.")]):
++            ltpage.add(glyph)
++        layout = MagicMock()
++        layout.shape = (800, 600)
++        layout.__getitem__.return_value = 1
++        self.converter.layout = {1: layout}
++        self.converter.thread = 1
++        self.converter.fontmap = {"tiro": Mock(to_unichr=lambda c: chr(c), char_width=lambda c: 0.5)}
++        self.converter.noto_name = "noto"
++        self.converter.noto = Mock(char_lengths=lambda ch, size: [size], has_glyph=lambda c: 1)
++        self.converter.receive_layout(ltpage)
++        self.assertEqual(reports, [(0, 2), (1, 2), (2, 2)])
++
++    def test_cancel_stops_before_the_next_paragraph(self):
++        import threading
++        from asyncio import CancelledError
++        event = threading.Event()
++        event.set()
++        self.converter.cancellation_event = event
++        self.converter.translator.translate = Mock(return_value="x")
++        ltpage = LTPage(1, (0, 0, 600, 800))
++        for glyph in glyphs([(50, 700, "Hello world.")]):
++            ltpage.add(glyph)
++        layout = MagicMock()
++        layout.shape = (800, 600)
++        layout.__getitem__.return_value = 1
++        self.converter.layout = {1: layout}
++        self.converter.thread = 1
++        with self.assertRaises(CancelledError):
++            self.converter.receive_layout(ltpage)
++        self.converter.translator.translate.assert_not_called()
++
++    def test_hard_break_rules(self):
++        self.assertTrue(is_hard_break("Scope ........ 12", "Terms"))
++        self.assertTrue(is_hard_break("Scope", "(a) first"))
++        self.assertTrue(is_hard_break("Scope", "1.2.3 Terms"))
++        self.assertTrue(is_hard_break("Scope", "iv) fourth"))
++        self.assertFalse(is_hard_break("the value is 3.5 and", "2010 was the year"))
++        self.assertFalse(is_hard_break("written by", "J. Smith in"))
++        self.assertFalse(is_hard_break("see Fig. 1. The", "result is"))
++
+     def test_invalid_translation_service(self):
+         with self.assertRaises(ValueError):
+             TranslateConverter(
+-- 
+2.56.0.windows.4
+

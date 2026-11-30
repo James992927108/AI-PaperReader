@@ -1,0 +1,1053 @@
+From cb507ebf72bf475f377b36acaa4b56f0ad98f8a0 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Mon, 30 Nov 2026 12:56:45 +0800
+Subject: [PATCH] Page translation: re-translate, chat first, GPU-idle reading
+ ahead, progress, top-bar tools
+
+- Reading settings: re-translate this page or the whole document (store clear;
+  the running batch is cancelled and discarded).
+- A chat answer cancels the running batch; translation resumes afterwards.
+- With the five-page window done and nvidia-smi showing the GPU idle (<40%),
+  translation continues through the document; a busy GPU holds background batches.
+- Pages not scheduled yet say they are translated when the reader gets there.
+- Progress bars: pages translated in the document, the running batch and its
+  paragraphs; translated-page slots show their paragraph progress.
+- Original|translation, figure selection and reading settings move to the app
+  top bar, which now stays visible in focused reading.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/desktop-bridge.cjs     |   5 +
+ outputs/client/desktop/gpu-load.cjs           |  24 ++++
+ outputs/client/desktop/main.cjs               |   4 +-
+ .../client/desktop/page-translation-store.cjs |  16 +++
+ outputs/client/desktop/page-translation.cjs   | 110 ++++++++++++++++--
+ outputs/client/desktop/preload.cjs            |   1 +
+ outputs/client/package.json                   |   4 +-
+ outputs/client/scripts/build-desktop.mjs      |   4 +-
+ outputs/client/src/App.tsx                    |   6 +-
+ outputs/client/src/adapters/desktop.ts        |   1 +
+ .../client/src/components/DocumentReader.tsx  |  11 +-
+ .../src/components/PageTranslationSwitch.tsx  |  41 +++++--
+ .../client/src/components/ReaderToolbar.tsx   |  16 ++-
+ .../client/src/components/TranslatedPage.tsx  |   9 +-
+ outputs/client/src/domain/page-translation.ts |  38 +++++-
+ outputs/client/src/i18n/messages.ts           |  11 ++
+ outputs/client/src/i18n/traditional.ts        |  11 ++
+ outputs/client/src/styles.css                 |  18 ++-
+ outputs/client/tests/desktop-startup.test.ts  |   1 +
+ outputs/client/tests/gpu-load.test.ts         |  18 +++
+ .../tests/page-translation-bridge.test.ts     |   5 +-
+ .../tests/page-translation-reader.test.ts     |  26 ++++-
+ .../tests/page-translation-store.test.ts      |  20 ++++
+ outputs/client/tests/page-translation.test.ts | 104 ++++++++++++++++-
+ 24 files changed, 458 insertions(+), 46 deletions(-)
+ create mode 100644 outputs/client/desktop/gpu-load.cjs
+ create mode 100644 outputs/client/tests/gpu-load.test.ts
+
+diff --git a/outputs/client/desktop/desktop-bridge.cjs b/outputs/client/desktop/desktop-bridge.cjs
+index 4dccf63..25e1271 100644
+--- a/outputs/client/desktop/desktop-bridge.cjs
++++ b/outputs/client/desktop/desktop-bridge.cjs
+@@ -58,6 +58,11 @@ function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, pageT
+       pageTranslation.setPage(hash, page, { auto: value.auto });
+     });
+     ipcMain.handle('learn:pt-retry', (event, value) => { const { hash, page } = pageRequest(event, value); pageTranslation.retry(hash, page); });
++    ipcMain.handle('learn:pt-retranslate', (event, value) => {
++      const { hash, page } = pageRequest(event, value);
++      if (typeof value.all !== 'boolean') throw new Error('页面翻译请求不正确。');
++      return pageTranslation.retranslate(hash, page, { all: value.all });
++    });
+     ipcMain.handle('learn:pt-idle', (event, value) => {
+       if (!trusted(event)) throw new Error('此页面无法使用页面翻译。');
+       const hash = value?.hash;
+diff --git a/outputs/client/desktop/gpu-load.cjs b/outputs/client/desktop/gpu-load.cjs
+new file mode 100644
+index 0000000..32e3869
+--- /dev/null
++++ b/outputs/client/desktop/gpu-load.cjs
+@@ -0,0 +1,24 @@
++/**
++ * GPU utilisation in percent from nvidia-smi, for deciding whether background page
++ * translation may start. Resolves null when it cannot be read (no NVIDIA driver, timeout),
++ * and stops asking once nvidia-smi turns out to be missing.
++ */
++const { execFile } = require('node:child_process');
++
++function parseUtilisation(output) {
++  const values = String(output).split(/\r?\n/).map(line => Number.parseFloat(line)).filter(Number.isFinite);
++  return values.length ? Math.max(...values) : null;
++}
++
++function createGpuLoad({ run = execFile, timeoutMs = 3000 } = {}) {
++  let missing = false;
++  return () => new Promise(resolve => {
++    if (missing) return resolve(null);
++    run('nvidia-smi', ['--query-gpu=utilization.gpu', '--format=csv,noheader,nounits'], { timeout: timeoutMs, windowsHide: true }, (error, stdout) => {
++      if (error?.code === 'ENOENT') missing = true;
++      resolve(error ? null : parseUtilisation(stdout));
++    });
++  });
++}
++
++module.exports = { createGpuLoad, parseUtilisation };
+diff --git a/outputs/client/desktop/main.cjs b/outputs/client/desktop/main.cjs
+index 2bc8ce6..7a3dc66 100644
+--- a/outputs/client/desktop/main.cjs
++++ b/outputs/client/desktop/main.cjs
+@@ -3,6 +3,7 @@ const { join, resolve, dirname } = require('node:path');
+ const { startLocalOllama, findConfig, findPortableDataDir, loadConfig } = require('./local-ollama.cjs');
+ const { createPageTranslation, createWorkerProcess, loadPdf2zhConfig } = require('./page-translation.cjs');
+ const { createPageTranslationStore } = require('./page-translation-store.cjs');
++const { createGpuLoad } = require('./gpu-load.cjs');
+ const { randomBytes } = require('node:crypto');
+ const { once } = require('node:events');
+ const { mkdir, readFile, writeFile } = require('node:fs/promises');
+@@ -165,6 +166,7 @@ function createLocalPageTranslation() {
+       startWorker: () => createWorkerProcess(config, { env }),
+       isBusy: () => activeModelRequests > 0,
+       isVisible: () => Boolean(window && !window.isDestroyed() && window.isVisible() && !window.isMinimized()),
++      gpuLoad: createGpuLoad(),
+       onStatus: status => desktopBridge?.sendPageTranslationStatus(status),
+       log: (event, data) => startupLog.write(event, data),
+     });
+@@ -209,7 +211,7 @@ if (!ownsLock) {
+       env: { AI_BASE_URL: 'https://api.deepseek.com', AI_MODEL: 'deepseek-flash' },
+       distDir: join(__dirname, 'dist'), accessToken: token, allowDevOrigins: false, timeoutMs: 300000,
+       fetch: createModelFetch(desktopSession), transport: 'system-proxy', onRequestLog: record => requestLog.write(record),
+-      onModelActivity: count => { activeModelRequests = count; if (count === 0) pageTranslation?.kick(); },
++      onModelActivity: count => { activeModelRequests = count; if (count === 0) pageTranslation?.kick(); else pageTranslation?.yieldToChat(); },
+       profileStore: createProfileStore({ filePath: join(profile, 'model-profiles.json'), safeStorage, ...localProfileDefaults(localOllamaProfiles) }),
+     });
+     server.listen(smoke ? interactiveSmoke ? 4338 : 0 : 4327, '127.0.0.1');
+diff --git a/outputs/client/desktop/page-translation-store.cjs b/outputs/client/desktop/page-translation-store.cjs
+index 5f65e42..27f959d 100644
+--- a/outputs/client/desktop/page-translation-store.cjs
++++ b/outputs/client/desktop/page-translation-store.cjs
+@@ -76,6 +76,22 @@ function createPageTranslationStore({ directory, limitBytes, now = Date.now }) {
+     },
+     async recordFailure(hash, pages) { await update(hash, index => { index.failed = [...new Set([...index.failed, ...pages])]; }); },
+     async clearFailure(hash, page) { await update(hash, index => { index.failed = index.failed.filter(item => item !== page); }); },
++    /**
++     * Forgets the translation of `pages` (all pages when null) so they are translated again,
++     * then deletes every batch file the index no longer refers to.
++     */
++    async clear(hash, pages) {
++      if (!(await exists(folder(hash)))) return;
++      const index = await update(hash, current => {
++        if (pages === null) current.pages = {};
++        else for (const page of pages) delete current.pages[page];
++        current.failed = pages === null ? [] : current.failed.filter(page => !pages.includes(page));
++      });
++      const used = new Set(Object.values(index.pages));
++      for (const name of await fs.readdir(folder(hash))) {
++        if (BATCH.test(name) && !used.has(name)) await fs.rm(join(folder(hash), name), { force: true });
++      }
++    },
+     /** The batch file holding `page` and that page's 1-based number inside it. */
+     async readPage(hash, page) {
+       const name = (await readIndex(hash)).pages[page];
+diff --git a/outputs/client/desktop/page-translation.cjs b/outputs/client/desktop/page-translation.cjs
+index e2b7d2d..6062c43 100644
+--- a/outputs/client/desktop/page-translation.cjs
++++ b/outputs/client/desktop/page-translation.cjs
+@@ -58,15 +58,34 @@ function createWorkerProcess(config, { env = process.env, spawnProcess = spawn }
+   };
+ }
+ 
+-function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus, log = () => {}, now = Date.now }) {
++// Background batches start only when other programs leave the GPU mostly idle. A reading is
++// reused for GPU_TTL; one taken just after our own batch may still show that batch's load.
++const GPU_BUSY = 40, GPU_TTL = 10_000, GPU_SETTLE = 5_000, GPU_RECHECK = 3_000;
++
++/**
++ * gpuLoad: optional () => Promise<number | null>, the GPU utilisation in percent (null when unknown).
++ * Pages the reader is waiting for (the wanted page) never wait for the GPU.
++ */
++function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus, gpuLoad = null, log = () => {}, now = Date.now, setTimer = setTimeout }) {
+   const docs = new Map();
+   let active = null, worker = null, ready = false, running = null, crashes = 0, stopped = false, disposed = false;
+-  let startedAt = 0, waitingFor = null;
++  let startedAt = 0, waitingFor = null, lastBatchEnd = -Infinity, gpuTimer = null;
++  let gpu = { load: 0, at: -Infinity, checking: false, known: false };
+ 
+   const emit = () => {
+     const doc = active && docs.get(active);
+     if (!doc) return;
+-    onStatus({ hash: active, done: [...doc.done].sort((a, b) => a - b), running: running?.hash === active ? [...running.pages] : [], failed: [...doc.failed].sort((a, b) => a - b), stopped });
++    // Pages that will be translated without the reader moving: the wanted page and, with
++    // background translation, the rest of the window. Others wait until the reader gets there.
++    const queued = new Set();
++    if (doc.wanted !== null && !doc.done.has(doc.wanted)) queued.add(doc.wanted);
++    if (doc.auto && !stopped) for (let page = doc.current; page < doc.pageCount && inWindow(page, doc.current); page++) if (!doc.done.has(page) && !doc.failed.has(page)) queued.add(page);
++    const mine = running?.hash === active;
++    onStatus({
++      hash: active, done: [...doc.done].sort((a, b) => a - b), running: mine ? [...running.pages] : [], failed: [...doc.failed].sort((a, b) => a - b), queued: [...queued].sort((a, b) => a - b), stopped,
++      // Paragraphs done on the progress.page-th page of the running batch.
++      ...(mine && running.progress ? { progress: { ...running.progress } } : {}),
++    });
+   };
+   const storeError = error => log('page-translation-store-error', { code: error?.code || 'UNKNOWN' });
+   // Logged once per change, so startup.log shows why nothing is being translated.
+@@ -78,8 +97,35 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+     const doc = docs.get(active);
+     if (!running || !doc || running.hash !== active) return false;
+     if (doc.wanted !== null) return running.pages.includes(doc.wanted);
+-    return doc.auto && running.pages.some(page => inWindow(page, doc.current));
++    if (!doc.auto) return false;
++    if (running.pages.some(page => inWindow(page, doc.current))) return true;
++    // A batch beyond the window may finish only while the window has nothing left to do.
++    return running.ahead && !windowBatch(doc).length;
++  };
++  const windowBatch = doc => nextBatch({ current: doc.current, pageCount: doc.pageCount, done: doc.done, blocked: doc.failed });
++  // With the window done, keep going through the rest of the document.
++  const aheadBatch = doc => nextBatch({ current: doc.current, pageCount: doc.pageCount, done: doc.done, blocked: doc.failed, ahead: doc.pageCount });
++  const later = delay => {
++    if (gpuTimer || disposed) return;
++    gpuTimer = setTimer(() => { gpuTimer = null; pump(); }, delay);
+   };
++  /** true / false, or null while a reading is on its way (pump runs again when it arrives). */
++  function gpuIdle() {
++    if (!gpuLoad) return true;
++    if (now() - gpu.at < GPU_TTL) {
++      if (gpu.load < GPU_BUSY) return true;
++      // Possibly still our own batch: look again shortly before deciding.
++      if (gpu.at - lastBatchEnd < GPU_SETTLE) { gpu.at = -Infinity; later(GPU_RECHECK); return null; }
++      later(GPU_TTL);
++      return false;
++    }
++    if (!gpu.checking) {
++      gpu.checking = true;
++      const done = load => { const known = typeof load === 'number' && Number.isFinite(load); gpu = { load: known ? load : 0, at: now(), checking: false, known }; pump(); };
++      Promise.resolve().then(gpuLoad).then(done, () => done(null));
++    }
++    return null;
++  }
+   const cancelIfStale = () => {
+     if (running && !running.cancelled && !stillUseful()) { running.cancelled = true; worker?.send({ cancel: running.id }); }
+   };
+@@ -107,14 +153,24 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+     if (!doc) return;
+     if (isBusy()) return waiting('busy');
+     if (!isVisible()) return waiting('hidden');
+-    let pages = [];
++    let pages = [], ahead = false;
+     if (doc.wanted !== null && !doc.done.has(doc.wanted)) pages = [doc.wanted];
+-    else if (doc.auto && !stopped) pages = nextBatch({ current: doc.current, pageCount: doc.pageCount, done: doc.done, blocked: doc.failed });
++    else if (doc.auto && !stopped) {
++      pages = windowBatch(doc);
++      const wantsAhead = !pages.length && Boolean(gpuLoad) && aheadBatch(doc).length > 0;
++      if (pages.length || wantsAhead) {
++        const idle = gpuIdle();
++        if (idle === null) return waiting('gpu-check');
++        if (!idle) return waiting('gpu');
++        // Only with a GPU reading: without one there is no way to tell the machine is idle.
++        if (wantsAhead && gpu.known) { pages = aheadBatch(doc); ahead = true; }
++      }
++    }
+     if (!pages.length) return waiting(stopped && doc.auto ? 'stopped' : null);
+     ensureWorker();
+     if (!ready) return waiting('starting');
+     waiting(null);
+-    running = { id: randomUUID(), hash: active, pages, cancelled: false, output: store.batchPath(active, pages) };
++    running = { id: randomUUID(), hash: active, pages, ahead, cancelled: false, output: store.batchPath(active, pages) };
+     worker.send({ id: running.id, source: store.sourcePath(active), pages, output: running.output });
+     emit();
+   }
+@@ -122,9 +178,16 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+   async function handle(message) {
+     if (message?.ready === true) { ready = true; log('page-translation-worker-ready', { ms: now() - startedAt }); pump(); return; }
+     if (!running || message?.id !== running.id) return;
++    if (message.progress) {
++      const { page, done, total } = message.progress;
++      if ([page, done, total].every(Number.isInteger)) { running.progress = { page, done, total }; emit(); }
++      return;
++    }
+     const finished = running, doc = docs.get(finished.hash);
+     try {
+-      if (message.ok === true) {
++      if (finished.discard) {
++        await store.clear(finished.hash, []);
++      } else if (message.ok === true) {
+         crashes = 0;
+         await store.recordBatch(finished.hash, finished.pages, finished.output);
+         for (const page of finished.pages) { doc.done.add(page); doc.failed.delete(page); }
+@@ -137,8 +200,8 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+       // Must never reach unhandledRejection, which quits the reader without saving.
+       storeError(error);
+     } finally {
+-      if (doc.wanted !== null && finished.pages.includes(doc.wanted) && !message.cancelled) doc.wanted = null;
+-      running = null;
++      if (doc.wanted !== null && finished.pages.includes(doc.wanted) && !message.cancelled && !finished.discard) doc.wanted = null;
++      running = null; lastBatchEnd = now();
+       emit();
+       pump();
+     }
+@@ -165,6 +228,22 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+       void store.clearFailure(hash, page).catch(storeError);
+       cancelIfStale(); emit(); pump();
+     },
++    /** Drops the saved translation of `page` (or of every page) and translates `page` again first. */
++    async retranslate(hash, page, { all }) {
++      const doc = docs.get(hash);
++      if (!doc) return;
++      const pages = all ? null : [page];
++      if (running?.hash === hash && (all || running.pages.includes(page))) {
++        // A batch started before the reset must not be saved over it.
++        running.discard = true;
++        if (!running.cancelled) { running.cancelled = true; worker?.send({ cancel: running.id }); }
++      }
++      if (all) { doc.done.clear(); doc.failed.clear(); } else { doc.done.delete(page); doc.failed.delete(page); }
++      active = hash; doc.wanted = page;
++      emit();
++      try { await store.clear(hash, pages); } catch (error) { storeError(error); }
++      emit(); pump();
++    },
+     /** The reader no longer wants pages of this document (closed, background off, not shown). */
+     idle(hash) {
+       const doc = docs.get(hash);
+@@ -179,8 +258,19 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+       return result;
+     },
+     kick() { pump(); },
++    /**
++     * A chat answer is starting: stop the running batch so the model serves the chat first.
++     * Paragraphs already translated stay in pdf2zh's cache, so the batch resumes quickly.
++     */
++    yieldToChat() {
++      if (!running || running.cancelled) return;
++      running.cancelled = true;
++      worker?.send({ cancel: running.id });
++      log('page-translation-yield', { pages: running.pages.length });
++    },
+     async dispose() {
+       disposed = true;
++      if (gpuTimer) clearTimeout(gpuTimer);
+       if (running) worker?.send({ cancel: running.id });
+       worker?.kill(); worker = null; running = null;
+     },
+diff --git a/outputs/client/desktop/preload.cjs b/outputs/client/desktop/preload.cjs
+index 1e0e6f7..86d329c 100644
+--- a/outputs/client/desktop/preload.cjs
++++ b/outputs/client/desktop/preload.cjs
+@@ -30,6 +30,7 @@ contextBridge.exposeInMainWorld('learnSomething', {
+     open: (hash, bytes, pageCount) => ipcRenderer.invoke('learn:pt-open', { hash, bytes, pageCount }),
+     setPage: (hash, page, auto) => ipcRenderer.invoke('learn:pt-page', { hash, page, auto }),
+     retry: (hash, page) => ipcRenderer.invoke('learn:pt-retry', { hash, page }),
++    retranslate: (hash, page, all) => ipcRenderer.invoke('learn:pt-retranslate', { hash, page, all }),
+     read: (hash, page) => ipcRenderer.invoke('learn:pt-read', { hash, page }),
+     idle: hash => ipcRenderer.invoke('learn:pt-idle', { hash }),
+     onStatus(handler) {
+diff --git a/outputs/client/package.json b/outputs/client/package.json
+index 7eeff88..f048308 100644
+--- a/outputs/client/package.json
++++ b/outputs/client/package.json
+@@ -2,7 +2,7 @@
+   "name": "ai-embedded-paper-pdf-reader-client",
+   "version": "1.6.1",
+   "upstreamVersion": "0.1.45",
+-  "buildId": "20261127.14",
++  "buildId": "20261130.7",
+   "private": true,
+   "license": "MIT",
+   "type": "module",
+@@ -47,5 +47,5 @@
+     "typescript": "7.0.2",
+     "vite": "8.3.4"
+   },
+-  "buildTime": "2026-11-27T08:26:46.445Z"
++  "buildTime": "2026-11-30T04:51:03.258Z"
+ }
+diff --git a/outputs/client/scripts/build-desktop.mjs b/outputs/client/scripts/build-desktop.mjs
+index 0689a04..d112c5e 100644
+--- a/outputs/client/scripts/build-desktop.mjs
++++ b/outputs/client/scripts/build-desktop.mjs
+@@ -47,7 +47,7 @@ await copyFile(resolve(root, 'desktop/profile-store.cjs'), resolve(stage, 'profi
+ await copyFile(resolve(root, 'desktop/model-network.cjs'), resolve(stage, 'model-network.cjs'));
+ await copyFile(resolve(root, 'desktop/request-log.cjs'), resolve(stage, 'request-log.cjs'));
+ await copyFile(resolve(root, 'desktop/local-ollama.cjs'), resolve(stage, 'local-ollama.cjs'));
+-for (const name of ['preload.cjs', 'desktop-bridge.cjs', 'page-translation.cjs', 'page-translation-store.cjs', 'page-translation-schedule.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs']) await copyFile(resolve(root, 'desktop', name), resolve(stage, name));
++for (const name of ['preload.cjs', 'desktop-bridge.cjs', 'page-translation.cjs', 'page-translation-store.cjs', 'page-translation-schedule.cjs', 'gpu-load.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs']) await copyFile(resolve(root, 'desktop', name), resolve(stage, name));
+ await copyFile(resolve(root, 'desktop/icon.png'), resolve(stage, 'icon.png'));
+ // Include actual installed license texts, while keeping source, credentials,
+ // package-manager links and personal runtime data out of the desktop payload.
+@@ -133,7 +133,7 @@ async function packageWindows() {
+       directories: { app: stage, output },
+       electronVersion,
+       electronDist: dirname(require('electron')),
+-      files: ['main.cjs', 'startup.cjs', 'profile-store.cjs', 'model-network.cjs', 'request-log.cjs', 'local-ollama.cjs', 'page-translation.cjs', 'page-translation-store.cjs', 'page-translation-schedule.cjs', 'preload.cjs', 'desktop-bridge.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs', 'server.cjs', 'icon.png', 'licenses/**/*', 'dist/**/*', 'package.json'],
++      files: ['main.cjs', 'startup.cjs', 'profile-store.cjs', 'model-network.cjs', 'request-log.cjs', 'local-ollama.cjs', 'page-translation.cjs', 'page-translation-store.cjs', 'page-translation-schedule.cjs', 'gpu-load.cjs', 'preload.cjs', 'desktop-bridge.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs', 'server.cjs', 'icon.png', 'licenses/**/*', 'dist/**/*', 'package.json'],
+       extraFiles: [
+         { from: resolve(root, '../../LICENSE'), to: 'LICENSE' },
+         { from: resolve(stage, 'THIRD-PARTY-NOTICES.txt'), to: 'THIRD-PARTY-NOTICES.txt' },
+diff --git a/outputs/client/src/App.tsx b/outputs/client/src/App.tsx
+index 451335e..d245a63 100644
+--- a/outputs/client/src/App.tsx
++++ b/outputs/client/src/App.tsx
+@@ -147,6 +147,8 @@ export default function App() {
+   const fileController = useRef<AbortController | null>(null);
+   const [openDocumentId, setOpenDocumentId] = useState<string | null>(null);
+   const [readerFocused, setReaderFocused] = useState(true);
++  // Where the open document puts its settings and actions: the top bar, so every setting is in one row.
++  const [readerToolsSlot, setReaderToolsSlot] = useState<HTMLDivElement | null>(null);
+   const [lastReader, setLastReader] = useState<ReaderSession | null>(loadReaderSession);
+   const [chatTextReference, setChatTextReference] = useState<ChatTextReference | null>(null);
+   const library = useLocalLibrary(workspace);
+@@ -598,14 +600,14 @@ export default function App() {
+     <main className="main-pane">
+       <header className="topbar">
+         <div className="topbar-heading"><button className="icon-button sidebar-toggle" aria-label={t(sidebarCollapsed ? '展开侧边栏' : '收起侧边栏')} title={t(sidebarCollapsed ? '展开侧边栏' : '收起侧边栏') + ' (Ctrl+B)'} aria-expanded={!sidebarCollapsed} onClick={() => setSidebarCollapsed(value => !value)}>{sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</button><button className="icon-button mobile-menu" aria-label={t("打开对话列表")} onClick={() => setSidebarOpen(true)}><Menu size={20} /></button><span>{openDocument && readerFocused ? openDocument.name : active.title}</span><span className="version-badge" title={t("构建 {0} · {1}", [__APP_BUILD__, new Date(__APP_BUILD_TIME__).toLocaleString(getLocale(), { hour12: false })])}>v{__APP_VERSION__} · {t('上游 {0}', [__APP_UPSTREAM_VERSION__])}</span></div>
+-        <div className="topbar-actions"><TranslationButton />{splitActive && <SplitLayoutMenu share={chatShare} orientation={splitLayout.orientation} resolved={splitOrientation} onPreset={commitSplit} onOrientation={orientation => setSplitLayout(layout => ({ ...layout, orientation }))} />}<div className="reader-mode-actions">{!openDocument && reopenDocument && <button type="button" className="reader-mode-button" aria-label={t('展开文档与聊天并排阅读')} title={t('展开文档：{0}', [reopenDocument.name])} disabled={fileBusy || turnBusy} onClick={() => expandReader('split')}><Columns2 size={17} /><span>{t('展开文档')}</span></button>}<button type="button" className="reader-mode-button" aria-label={t('返回阅读模式')} title={t('返回阅读模式')} disabled={fileBusy || turnBusy} onClick={() => expandReader('focused')}><BookOpen size={17} /><span>{t('阅读模式')}</span></button></div><button className="icon-button" aria-label={t("备份当前对话")} title={t("单独备份这个对话及其文件")} onClick={() => void downloadBackup(active.id)}><Download size={17} /></button><button className={'connection-button ' + (settings.mode === 'demo' ? 'demo-connection' : '')} onClick={() => setSettingsOpen(true)}><span className="status-dot" />{settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")}<Settings2 size={14} /></button></div>
++        <div className="topbar-actions"><div className="topbar-document-tools" ref={setReaderToolsSlot} /><TranslationButton />{splitActive && <SplitLayoutMenu share={chatShare} orientation={splitLayout.orientation} resolved={splitOrientation} onPreset={commitSplit} onOrientation={orientation => setSplitLayout(layout => ({ ...layout, orientation }))} />}<div className="reader-mode-actions">{!openDocument && reopenDocument && <button type="button" className="reader-mode-button" aria-label={t('展开文档与聊天并排阅读')} title={t('展开文档：{0}', [reopenDocument.name])} disabled={fileBusy || turnBusy} onClick={() => expandReader('split')}><Columns2 size={17} /><span>{t('展开文档')}</span></button>}<button type="button" className="reader-mode-button" aria-label={t('返回阅读模式')} title={t('返回阅读模式')} disabled={fileBusy || turnBusy} onClick={() => expandReader('focused')}><BookOpen size={17} /><span>{t('阅读模式')}</span></button></div><button className="icon-button" aria-label={t("备份当前对话")} title={t("单独备份这个对话及其文件")} onClick={() => void downloadBackup(active.id)}><Download size={17} /></button><button className={'connection-button ' + (settings.mode === 'demo' ? 'demo-connection' : '')} onClick={() => setSettingsOpen(true)}><span className="status-dot" />{settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")}<Settings2 size={14} /></button></div>
+       </header>
+       <div ref={setWorkspaceElement} className={'workspace-content ' + (openDocument ? 'with-reader' : '') + (splitActive ? ' split-active split-' + splitOrientation : '')} style={splitActive ? { '--chat-share': String(chatShare) } as CSSProperties : undefined}>
+       <div className="conversation-pane">
+       <ChatView key={active.id} visible={!readerFocused} fileGroups={activeFileGroups} filesLoading={library.loading} conversation={active} isRunning={mainBusyId === active.id} globallyBusy={mainBusyId !== null || modelSwitchBusy || fileBusy || turnBusy} turnDeleteDisabled={workspace.conversations.some(conversation => conversation.annotations.some(isAnnotationGenerating))} textReference={chatTextReference} onClearTextReference={() => setChatTextReference(null)} modelSwitchDisabled={modelSwitchBusy || mainBusyId !== null || turnBusy || active.annotations.some(isAnnotationGenerating)} onChooseModel={id => { void chooseModel(id).catch(e => notify(errorText(e))); }} onManageModels={() => setSettingsOpen(true)} settings={settings} openAnnotationId={openAnnotationId} onOpen={setOpenAnnotationId} onSend={(q, ids) => sendMain(active.id, q, ids, chatTextReference || undefined)} onDeleteTurn={id => removeTurn(active.id, id)} onDeleteTurns={ids => removeTurn(active.id, ids)} annotationChatRequest={chatAnnotationRequest} onAnnotationReferenceHandled={() => setChatAnnotationRequest(null)} onReferenceToChat={referenceAnnotationToChat} onStop={() => mainRequest.current?.controller.abort()} onRegenerate={id => regenerate(active.id, id)} onVersion={(messageId, versionId) => setVersion(active.id, messageId, versionId)} onCreate={a => addAnnotation(active.id, a)} onUpdate={(id, patch) => editAnnotation(active.id, id, patch)} onAsk={id => askAnnotation(active.id, id)} onReask={(id, action) => reaskAnnotation(active.id, id, action)} onStopAnnotation={id => annotationRequests.current.get(id)?.abort()} onDelete={id => removeAnnotation(active.id, id)} onNotify={notify} onUpload={() => uploadInput.current?.click()} onOpenDocument={id => { const document = active.documents?.find(d => d.id === id); if (document) openReaderReference({ conversationId: active.id, document }, 'split'); }} fileBusy={fileBusy} />
+       </div>
+       {splitActive && <ResizeHandle className={'split-handle split-handle-' + splitOrientation} orientation={splitOrientation === 'row' ? 'vertical' : 'horizontal'} label={t('调整聊天与文件的大小')} valueNow={chatShare * 100} onMove={moveSplit} onEnd={() => commitSplit(dragShare.current)} onReset={() => commitSplit(DEFAULT_SPLIT_LAYOUT[splitOrientation])} onStep={delta => commitSplit(chatShare + (splitOrientation === 'row' ? (rtl() ? -delta : delta) : -delta) * 0.02)} />}
+-      {(openDocument || readerFocused) && <div className="document-pane">{openDocument ? <DocumentReader onReferenceToChat={referenceAnnotationToChat} figureSettings={settings} onFigureAsk={(id, image, profileId) => void askAnnotation(active.id, id, { image, profileId })} onFigureStrokes={(id, strokes) => { try { mutateConversation(active.id, c => updateFigureStrokes(c, id, strokes)); } catch (error) { notify(errorText(error)); } }} contextMode={contextMode} onContextMode={changeContextMode} onLocation={onReaderLocation} key={openDocument.id} modelLabel={settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")} onOpenModelSettings={() => setSettingsOpen(true)} onBackup={() => void downloadBackup(active.id)} focused={readerFocused} onOpenFile={chooseReaderFile} onToggleFocus={() => setReaderFocused(value => !value)} source={openDocument} conversationId={active.id} annotations={readerAnnotations} reservedColors={active.annotations.map(a => a.color)} openAnnotationId={openAnnotationId} onOpen={setOpenAnnotationId} onCreate={a => addAnnotation(active.id, a)} onUpdate={(id, patch) => editAnnotation(active.id, id, patch)} onAsk={id => askAnnotation(active.id, id)} onReask={(id, action) => reaskAnnotation(active.id, id, action)} onStop={id => annotationRequests.current.get(id)?.abort()} onDelete={id => removeAnnotation(active.id, id)} onNotify={notify} disabled={mainBusyId !== null || fileBusy || turnBusy} onClose={closeReader} /> : <ReaderHome menu={homeMenu} onDiscoverModels={() => { setSettingsIntent('discover'); setSettingsOpen(true); }} settings={settings} onChooseModel={id => { void chooseModel(id).catch(error => notify(errorText(error))); }} recent={library.recent} onSetRecentHidden={(selection, hide) => { if (!library.setRecentHidden(selection, hide)) notify(t('阅读列表整理仅在本次有效。')); }} conversations={workspace.conversations} busy={fileBusy || modelSwitchBusy || mainBusyId !== null || annotationRequests.current.size > 0} loading={library.loading} onOpenFile={chooseReaderFile} onOpenDocument={openLibraryDocument} onChat={() => setReaderFocused(false)} onSettings={() => setSettingsOpen(true)} />}</div>}
++      {(openDocument || readerFocused) && <div className="document-pane">{openDocument ? <DocumentReader toolsSlot={readerToolsSlot} onReferenceToChat={referenceAnnotationToChat} figureSettings={settings} onFigureAsk={(id, image, profileId) => void askAnnotation(active.id, id, { image, profileId })} onFigureStrokes={(id, strokes) => { try { mutateConversation(active.id, c => updateFigureStrokes(c, id, strokes)); } catch (error) { notify(errorText(error)); } }} contextMode={contextMode} onContextMode={changeContextMode} onLocation={onReaderLocation} key={openDocument.id} modelLabel={settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")} onOpenModelSettings={() => setSettingsOpen(true)} onBackup={() => void downloadBackup(active.id)} focused={readerFocused} onOpenFile={chooseReaderFile} onToggleFocus={() => setReaderFocused(value => !value)} source={openDocument} conversationId={active.id} annotations={readerAnnotations} reservedColors={active.annotations.map(a => a.color)} openAnnotationId={openAnnotationId} onOpen={setOpenAnnotationId} onCreate={a => addAnnotation(active.id, a)} onUpdate={(id, patch) => editAnnotation(active.id, id, patch)} onAsk={id => askAnnotation(active.id, id)} onReask={(id, action) => reaskAnnotation(active.id, id, action)} onStop={id => annotationRequests.current.get(id)?.abort()} onDelete={id => removeAnnotation(active.id, id)} onNotify={notify} disabled={mainBusyId !== null || fileBusy || turnBusy} onClose={closeReader} /> : <ReaderHome menu={homeMenu} onDiscoverModels={() => { setSettingsIntent('discover'); setSettingsOpen(true); }} settings={settings} onChooseModel={id => { void chooseModel(id).catch(error => notify(errorText(error))); }} recent={library.recent} onSetRecentHidden={(selection, hide) => { if (!library.setRecentHidden(selection, hide)) notify(t('阅读列表整理仅在本次有效。')); }} conversations={workspace.conversations} busy={fileBusy || modelSwitchBusy || mainBusyId !== null || annotationRequests.current.size > 0} loading={library.loading} onOpenFile={chooseReaderFile} onOpenDocument={openLibraryDocument} onChat={() => setReaderFocused(false)} onSettings={() => setSettingsOpen(true)} />}</div>}
+       </div>
+     </main>
+     <input ref={fileInput} className="visually-hidden" type="file" accept=".json,application/json" onChange={e => { const file = e.target.files?.[0]; if (file) void importBackup(file); }} aria-label={t("导入聊天备份")} />
+diff --git a/outputs/client/src/adapters/desktop.ts b/outputs/client/src/adapters/desktop.ts
+index 8dc1f61..df6a33d 100644
+--- a/outputs/client/src/adapters/desktop.ts
++++ b/outputs/client/src/adapters/desktop.ts
+@@ -19,6 +19,7 @@ export interface DesktopBridge {
+     open: (hash: string, bytes: Uint8Array, pageCount: number) => Promise<void>;
+     setPage: (hash: string, page: number, auto: boolean) => Promise<void>;
+     retry: (hash: string, page: number) => Promise<void>;
++    retranslate: (hash: string, page: number, all: boolean) => Promise<void>;
+     read: (hash: string, page: number) => Promise<{ bytes: Uint8Array; pageNumber: number } | null>;
+     idle: (hash: string) => Promise<void>;
+     onStatus: (handler: (status: import('../domain/page-translation').PageTranslationStatus) => void) => () => void;
+diff --git a/outputs/client/src/components/DocumentReader.tsx b/outputs/client/src/components/DocumentReader.tsx
+index 2466827..f9b3cb2 100644
+--- a/outputs/client/src/components/DocumentReader.tsx
++++ b/outputs/client/src/components/DocumentReader.tsx
+@@ -18,7 +18,7 @@ import { markReaderSearch } from '../adapters/reader-search';
+ import { readerAnnotationRange } from '../adapters/reader-location';
+ import { getDocumentBytes } from '../adapters/storage';
+ import { desktop } from '../adapters/desktop';
+-import { documentHash, loadBackgroundTranslation, pageStatus, saveBackgroundTranslation, shouldAutoTranslate, type PageTranslationStatus } from '../domain/page-translation';
++import { documentHash, loadBackgroundTranslation, pageStatus, saveBackgroundTranslation, shouldAutoTranslate, translationProgress, type PageTranslationStatus } from '../domain/page-translation';
+ import { TranslatedSlotPage } from './TranslatedPage';
+ import { loadReaderAppearance, loadReaderPosition, saveReaderAppearance, saveReaderPosition } from '../adapters/reader';
+ import { colorLuminance, readerTheme } from '../domain/reader';
+@@ -46,6 +46,8 @@ export interface DocumentReaderProps extends Omit<AnnotatedAnswerProps, 'message
+   modelLabel?: string; onOpenModelSettings?: () => void; onBackup?: () => void; onOpenFile?: () => void;
+   contextMode: DocumentContextMode; onContextMode: (value: DocumentContextMode) => void;
+   onLocation: (location: { documentId: string; pageNumber: number }) => void;
++  /** Top-bar element for the document settings and actions (see ReaderToolbar). */
++  toolsSlot?: HTMLElement | null;
+ }
+ const sameSet = (a: Set<number>, b: Set<number>) => a.size === b.size && [...a].every(value => b.has(value));
+ type PageGeometry = Record<number, { width: number; height: number }>;
+@@ -54,7 +56,7 @@ const ReaderPageSlot = memo(function ReaderPageSlot({ index, number, width, heig
+   return <div ref={element => register(index, element)} data-reader-page={index} className="reader-page-slot" style={{ width }}><p className="reader-page-label">{t('第 {0} 页', [number])}{empty ? t(' · 无可提取文字，暂不支持 OCR') : ''}</p><div className="reader-page-body" style={{ width, height }}>{children || <div className="reader-page-placeholder" aria-label={t('第 {0} 页，滚动到此处时显示', [number])} />}</div></div>;
+ });
+ 
+-function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel, onOpenModelSettings, onBackup, onOpenFile, contextMode, onContextMode, onLocation, figureSettings, onFigureAsk, onFigureStrokes, ...annotationProps }: DocumentReaderProps) {
++function PdfDocumentReader({ toolsSlot, source, onClose, focused, onToggleFocus, modelLabel, onOpenModelSettings, onBackup, onOpenFile, contextMode, onContextMode, onLocation, figureSettings, onFigureAsk, onFigureStrokes, ...annotationProps }: DocumentReaderProps) {
+   useLocale();
+   const translation = useTranslation();
+   // Keep only the active translation's source page mounted so scrolling cannot
+@@ -336,6 +338,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+     return () => { cancelled = true; controller.abort(); if (opened) { releasePdfDocument(opened); void opened.loadingTask.destroy().catch(() => {}); } };
+   }, [source.id, source.kind]);
+   const autoTranslate = useMemo(() => shouldAutoTranslate(source.pages), [source.pages]);
++  const ptProgress = useMemo(() => translationProgress(ptStatus, source.pages.length), [ptStatus, source.pages.length]);
+   useEffect(() => {
+     if (!pageTranslation || !ptHash) return;
+     return pageTranslation.onStatus(status => { if (status.hash === ptHash) setPtStatus(status); });
+@@ -406,7 +409,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+   const renderPage = (index: number) => <PdfAnnotatedPage {...annotationProps} figureSelecting={figureSelecting} onSelectFigure={onFigureAsk ? rect => selectFigure(index, rect) : undefined} readerStyle={palette} annotations={annotationsByPage.get(index) || []} messageId={source.pages[index].messageId} version={version(index)} pdf={pdf!} pageNumber={source.pages[index].pageNumber} availableWidth={availableWidth} zoom={zoom} appearance={appearance} compareOriginal={compareOriginal} onPageReady={() => ready(index)} queue={queue} scrollViewport={viewportRef} retainRaster={!continuous || nearPages.has(index) || forcedPage === index} maxPixels={pdfBasePixelLimit(nearPages.size + Number(forcedPage !== null && !nearPages.has(forcedPage)), continuous)} search={search?.pageIndex === index ? search : null} onSearchLocated={locateSearch} onPdfLink={link => void followPdfLink(link)} />;
+   const showTranslated = Boolean(translated && ptHash && pageTranslation);
+   const renderSlot = (index: number, size: { width: number; height?: number }) => showTranslated
+-    ? <TranslatedSlotPage hash={ptHash!} page={index} state={pageStatus(ptStatus, index)} width={size.width} height={size.height} read={readTranslated} appearance={appearance} compareOriginal={compareOriginal} maxPixels={pdfBasePixelLimit(nearPages.size + Number(forcedPage !== null && !nearPages.has(forcedPage)), continuous)} />
++    ? <TranslatedSlotPage hash={ptHash!} page={index} state={pageStatus(ptStatus, index)} paragraphs={ptProgress.batch?.page === index ? ptProgress.batch.paragraphs : null} width={size.width} height={size.height} read={readTranslated} appearance={appearance} compareOriginal={compareOriginal} maxPixels={pdfBasePixelLimit(nearPages.size + Number(forcedPage !== null && !nearPages.has(forcedPage)), continuous)} />
+     : renderPage(index);
+   const commitPage = () => {
+     if (!/^\d+$/u.test(pageInput)) { setPageInput(String(position.current.pageIndex + 1)); return; }
+@@ -418,7 +421,7 @@ function PdfDocumentReader({ source, onClose, focused, onToggleFocus, modelLabel
+   const palette = readerTheme(paper, ink) as CSSProperties;
+   const detached = !continuous && openedPage >= 0 && openedPage !== pageIndex ? annotationProps.annotations.find(annotation => annotation.id === annotationProps.openAnnotationId && annotation.deletedAt === undefined && !annotation.figure) : undefined;
+   return <section ref={rootRef} className="document-reader" role="region" aria-label={t("文档阅读：{0}", [source.name])} data-testid="document-reader" data-reader-focused={focused} data-reader-figure={!!openedFigure && figureDocked} data-figure-layout={figureStacked ? 'stacked' : 'side'} data-reader-dark={colorLuminance(paper) < .25 ? 'true' : 'false'} data-reader-narrow={narrow} data-reader-layout={continuous ? 'continuous' : 'paged'} style={palette}>
+-    <ReaderToolbar figureSelecting={figureSelecting} onToggleFigure={pdf && onFigureAsk && !translated ? toggleFigure : undefined} onReturnFromLink={linkHistory.length ? returnFromLink : undefined} contextMode={contextMode} onContextMode={onContextMode} relevantContext={usesRelevantContext(source, contextMode)} onOpenFile={onOpenFile} name={source.name} kind={source.kind} pageCount={source.pages.length} pageIndex={pageIndex} pageInput={pageInput} pageInputRef={pageInputRef} onPageInput={setPageInput} onCommitPage={commitPage} onPage={selectPage} zoom={zoom} onZoom={changeZoom} view={view} onView={switchView} translation={pageTranslation && ptHash ? { active: translated, status: pageStatus(ptStatus, pageIndex), background, onToggle: toggleTranslated, onRetry: () => { void pageTranslation.retry(ptHash, pageIndex).catch(() => {}); }, onBackground: value => { setBackground(value); saveBackgroundTranslation(value); } } : undefined} layout={layout} onLayout={switchLayout} appearance={appearance} onAppearance={value => { setCompareOriginal(false); setAppearance(value); }} saved={appearanceSaved && positionSaved} compareOriginal={compareOriginal} onCompareOriginal={() => setCompareOriginal(value => !value)} navigationOpen={navigationOpen} onToggleNavigation={() => setNavigationOpen(value => !value)} focused={focused} onToggleFocus={() => { flush(); onToggleFocus(); }} onClose={() => { flush(); onClose(); }} modelLabel={modelLabel} onOpenModelSettings={onOpenModelSettings} onBackup={onBackup} />
++    <ReaderToolbar toolsSlot={toolsSlot} figureSelecting={figureSelecting} onToggleFigure={pdf && onFigureAsk && !translated ? toggleFigure : undefined} onReturnFromLink={linkHistory.length ? returnFromLink : undefined} contextMode={contextMode} onContextMode={onContextMode} relevantContext={usesRelevantContext(source, contextMode)} onOpenFile={onOpenFile} name={source.name} kind={source.kind} pageCount={source.pages.length} pageIndex={pageIndex} pageInput={pageInput} pageInputRef={pageInputRef} onPageInput={setPageInput} onCommitPage={commitPage} onPage={selectPage} zoom={zoom} onZoom={changeZoom} view={view} onView={switchView} translation={pageTranslation && ptHash ? { active: translated, status: pageStatus(ptStatus, pageIndex), background, progress: ptProgress, onToggle: toggleTranslated, onRetry: () => { void pageTranslation.retry(ptHash, pageIndex).catch(() => {}); }, onRetranslate: all => { void pageTranslation.retranslate(ptHash, pageIndex, all).catch(() => {}); }, onBackground: value => { setBackground(value); saveBackgroundTranslation(value); } } : undefined} layout={layout} onLayout={switchLayout} appearance={appearance} onAppearance={value => { setCompareOriginal(false); setAppearance(value); }} saved={appearanceSaved && positionSaved} compareOriginal={compareOriginal} onCompareOriginal={() => setCompareOriginal(value => !value)} navigationOpen={navigationOpen} onToggleNavigation={() => setNavigationOpen(value => !value)} focused={focused} onToggleFocus={() => { flush(); onToggleFocus(); }} onClose={() => { flush(); onClose(); }} modelLabel={modelLabel} onOpenModelSettings={onOpenModelSettings} onBackup={onBackup} />
+     {figureSelecting && <div className="figure-selection-hint" role="status">{t('框选整图，随后可画圈提问；按 Esc 或 Ctrl+Alt+A 取消。')}</div>}
+     <div className="document-reader-body">
+       <ReaderNavigation open={navigationOpen} source={source} annotations={annotationProps.annotations} pageIndex={pageIndex} outline={outline} outlineLoading={loading || outlineLoading} outlineError={outlineError || Boolean(fileError)} outlineTruncated={outlineTruncated} onClose={() => setNavigationOpen(false)} onPage={selectPage} onSearch={selectSearch} onClearSearch={clearSearch} onAnnotation={selectAnnotation} />
+diff --git a/outputs/client/src/components/PageTranslationSwitch.tsx b/outputs/client/src/components/PageTranslationSwitch.tsx
+index 76b5fe1..2dd35f0 100644
+--- a/outputs/client/src/components/PageTranslationSwitch.tsx
++++ b/outputs/client/src/components/PageTranslationSwitch.tsx
+@@ -1,14 +1,18 @@
++import { useState } from 'react';
+ import { t } from '../i18n/locale';
+ import { useLocale } from '../i18n/react';
+-import type { PageState } from '../domain/page-translation';
++import type { PageState, TranslationProgress } from '../domain/page-translation';
+ 
+ // Rolling page translation controls. Kept free of stylesheet imports so
+ // they render in tests; styles live in styles.css.
+-//   PageTranslationSwitch   toolbar: 原文｜譯文 plus a dot for the current page's state
+-//   PageTranslationSettings reading settings: state text, retry, background choice
++//   PageTranslationSwitch   toolbar: 原文｜譯文, a dot for the current page's state, progress bars
++//   PageTranslationSettings reading settings: state text, retry, background choice, re-translate
+ export interface PageTranslationControls {
+   active: boolean; status: PageState; background: boolean;
+   onToggle: () => void; onRetry: () => void; onBackground: (value: boolean) => void;
++  /** Drops the saved translation of this page (or the whole document) and translates it again. */
++  onRetranslate: (all: boolean) => void;
++  progress?: TranslationProgress;
+ }
+ 
+ const NOTES: Partial<Record<PageState, string>> = {
+@@ -19,12 +23,25 @@ export function PageTranslationSwitch({ translation }: { translation: PageTransl
+   useLocale();
+   const { active, status } = translation;
+   const note = NOTES[status];
+-  return <div className="page-translation-switch" data-testid="page-translation-switch">
+-    <div className="document-view-switch" role="group" aria-label={t('原文与译文')}>
+-      <button type="button" aria-pressed={!active} onClick={() => { if (active) translation.onToggle(); }}>{t('原文')}</button>
+-      <button type="button" aria-pressed={active} onClick={() => { if (!active) translation.onToggle(); }}>{t('译文')}</button>
++  return <>
++    <div className="page-translation-switch" data-testid="page-translation-switch">
++      <div className="document-view-switch" role="group" aria-label={t('原文与译文')}>
++        <button type="button" aria-pressed={!active} onClick={() => { if (active) translation.onToggle(); }}>{t('原文')}</button>
++        <button type="button" aria-pressed={active} onClick={() => { if (!active) translation.onToggle(); }}>{t('译文')}</button>
++      </div>
++      {note && <span className="page-translation-dot" data-state={status} role="status" aria-label={t(note)} title={t(note)} />}
+     </div>
+-    {note && <span className="page-translation-dot" data-state={status} role="status" aria-label={t(note)} title={t(note)} />}
++    {translation.progress && <TranslationProgressBars progress={translation.progress} />}
++  </>;
++}
++
++/** Whole-document pages translated, and below it the running batch with its paragraph count. */ function TranslationProgressBars({ progress }: { progress: TranslationProgress }) {
++  useLocale();
++  const { done, total, batch } = progress;
++  const range = batch ? (batch.pages.length > 1 ? `${batch.pages[0] + 1}–${batch.pages[batch.pages.length - 1] + 1}` : String(batch.pages[0] + 1)) : '';
++  return <div className="page-translation-progress" data-testid="page-translation-progress">
++    <div className="page-translation-progress-row"><span>{t('译文 {0}/{1} 页', [done, total])}</span><progress aria-label={t('整份文件翻译进度')} max={Math.max(1, total)} value={done} /></div>
++    {batch && <div className="page-translation-progress-row"><span>{t('正在翻第 {0} 页', [range])}</span><progress aria-label={t('这一批翻译进度')} max={1} value={batch.fraction} />{batch.paragraphs && <span>{t('{0}/{1} 段', [batch.paragraphs.done, batch.paragraphs.total])}</span>}</div>}
+   </div>;
+ }
+ 
+@@ -32,9 +49,17 @@ export function PageTranslationSettings({ translation }: { translation: PageTran
+   useLocale();
+   const { status } = translation;
+   const note = NOTES[status];
++  // Re-translating a whole document takes minutes of GPU time, so it needs a second click.
++  const [confirmAll, setConfirmAll] = useState(false);
+   return <div className="reader-translation-settings">
+     <label className="reader-setting-row page-translation-background"><span>{t('背景预先翻译')}</span><input type="checkbox" checked={translation.background} onChange={event => translation.onBackground(event.target.checked)} /></label>
+     {note && <p className="reader-settings-help page-translation-note" role="status">{t(note)}
+       {(status === 'failed' || status === 'stopped') && <button type="button" className="profile-text-button" onClick={translation.onRetry}>{t('重试')}</button>}</p>}
++    <div className="reader-setting-row page-translation-redo"><span>{t('重新翻译')}</span>
++      <span>
++        <button type="button" className="profile-text-button" onClick={() => { setConfirmAll(false); translation.onRetranslate(false); }}>{t('这一页')}</button>
++        <button type="button" className="profile-text-button" onClick={() => { if (confirmAll) { setConfirmAll(false); translation.onRetranslate(true); } else setConfirmAll(true); }}>{t(confirmAll ? '确定重新翻译整份文件？' : '整份文件')}</button>
++      </span>
++    </div>
+   </div>;
+ }
+diff --git a/outputs/client/src/components/ReaderToolbar.tsx b/outputs/client/src/components/ReaderToolbar.tsx
+index fd7c4a0..22edb43 100644
+--- a/outputs/client/src/components/ReaderToolbar.tsx
++++ b/outputs/client/src/components/ReaderToolbar.tsx
+@@ -1,6 +1,7 @@
+ import { t } from '../i18n/locale';
+ import { useLocale } from '../i18n/react';
+ import { useEffect, useId, useRef, useState } from 'react';
++import { createPortal } from 'react-dom';
+ import type { RefObject } from 'react';
+ import { ArrowLeft, ChevronLeft, ChevronRight, Columns2, Crop, Download, Eye, FolderOpen, Maximize2, Minus, PanelLeft, Plus, Settings2, SlidersHorizontal, X } from 'lucide-react';
+ import type { ReaderAppearance } from '../domain/reader';
+@@ -26,6 +27,8 @@ interface Props {
+   modelLabel?: string; onOpenModelSettings?: () => void; onBackup?: () => void; onOpenFile?: () => void;
+   contextMode: DocumentContextMode; onContextMode: (value: DocumentContextMode) => void; relevantContext: boolean;
+   translation?: PageTranslationControls;
++  /** Top-bar element that hosts the document tools instead of this toolbar. */
++  toolsSlot?: HTMLElement | null;
+ }
+ 
+ export function ReaderToolbar(props: Props) {
+@@ -58,6 +61,14 @@ export function ReaderToolbar(props: Props) {
+     <button type="button" className="document-fit-button" title={t(ebook ? '恢复 100% 缩放' : '恢复适合宽度')} onClick={() => props.onZoom(1)}>{props.zoom === 1 && !ebook ? t("适合宽度") : `${Math.round(props.zoom * 100)}%`}</button>
+     <button type="button" className="document-icon-button" aria-label={t(ebook ? '放大电子书' : '放大 PDF')} disabled={props.zoom >= 2.5} onClick={() => props.onZoom(props.zoom + .25)}><Plus size={15} /></button>
+   </>;
++  // Document settings and actions. When the app gives a top-bar slot they are shown there,
++  // so every setting sits in one row; otherwise they stay in this toolbar.
++  const tools = <>
++    {ebook && typography && onTypography && <button ref={typographyTrigger} type="button" className="document-tool-button reader-typography-trigger" aria-label={t('电子书排版')} title={t('电子书排版')} aria-expanded={panel === 'typography'} aria-controls={typographyId} onClick={() => setPanel(value => value === 'typography' ? null : 'typography')}><span aria-hidden="true" className="reader-typography-icon">Aa</span><span className="reader-typography-label">{t('排版')}</span></button>}
++    {props.translation && <PageTranslationSwitch translation={props.translation} />}
++    {props.kind === 'pdf' && props.view === 'original' && props.onToggleFigure && <button type="button" className="reader-figure-button" aria-pressed={props.figureSelecting} aria-label={t(props.figureSelecting ? '取消框选图片' : '框选图片提问')} aria-keyshortcuts="Control+Alt+A" title={`${t(props.figureSelecting ? '取消框选图片' : '框选整图，再圈出疑问')} · Ctrl+Alt+A`} onClick={props.onToggleFigure}><Crop size={15} /><span>{t(props.figureSelecting ? '取消框选' : '框选图片')}</span></button>}
++    <button ref={settingsTrigger} type="button" className="document-icon-button reader-settings-trigger" aria-label={t("阅读设置")} title={t("阅读模式、配色与更多")} aria-controls={settingsId} aria-expanded={panel === 'reading'} onClick={() => setPanel(value => value === 'reading' ? null : 'reading')}><SlidersHorizontal size={18} /><span className="reader-settings-label">{t("阅读设置")}</span></button>
++  </>;
+   return <>
+     <header className="reader-toolbar" aria-label={t("阅读工具栏")} data-testid="reader-toolbar">
+       {props.onOpenFile && <button type="button" className="document-icon-button" aria-label={t("打开 PDF / 电子书")} title={t("打开 PDF / 电子书")} onClick={props.onOpenFile}><FolderOpen size={18} /></button>}
+@@ -70,10 +81,7 @@ export function ReaderToolbar(props: Props) {
+         <button type="button" className="document-icon-button" aria-label={t(ebook ? '下一章' : '下一页')} disabled={props.pageIndex >= props.pageCount - 1} onClick={() => props.onPage(props.pageIndex + 1)}><ChevronRight size={17} /></button>
+       </div>
+       {(ebook || props.kind === 'pdf' && props.view === 'original') && <div className="document-zoom-controls reader-toolbar-zoom">{zoomControls}</div>}
+-      {ebook && typography && onTypography && <button ref={typographyTrigger} type="button" className="document-tool-button reader-typography-trigger" aria-label={t('电子书排版')} title={t('电子书排版')} aria-expanded={panel === 'typography'} aria-controls={typographyId} onClick={() => setPanel(value => value === 'typography' ? null : 'typography')}><span aria-hidden="true" className="reader-typography-icon">Aa</span><span className="reader-typography-label">{t('排版')}</span></button>}
+-      {props.translation && <PageTranslationSwitch translation={props.translation} />}
+-      {props.kind === 'pdf' && props.view === 'original' && props.onToggleFigure && <button type="button" className="reader-figure-button" aria-pressed={props.figureSelecting} aria-label={t(props.figureSelecting ? '取消框选图片' : '框选图片提问')} aria-keyshortcuts="Control+Alt+A" title={`${t(props.figureSelecting ? '取消框选图片' : '框选整图，再圈出疑问')} · Ctrl+Alt+A`} onClick={props.onToggleFigure}><Crop size={15} /><span>{t(props.figureSelecting ? '取消框选' : '框选图片')}</span></button>}
+-      <button ref={settingsTrigger} type="button" className="document-icon-button" aria-label={t("阅读设置")} title={t("阅读模式、配色与更多")} aria-controls={settingsId} aria-expanded={panel === 'reading'} onClick={() => setPanel(value => value === 'reading' ? null : 'reading')}><SlidersHorizontal size={18} /></button>
++      {props.toolsSlot ? createPortal(<div className="topbar-reader-tools">{tools}</div>, props.toolsSlot) : tools}
+       <button type="button" className="document-icon-button" aria-label={props.focused ? t("显示聊天") : t("专注阅读")} title={props.focused ? t("显示聊天") : t("专注阅读")} onClick={props.onToggleFocus}>{props.focused ? <Columns2 size={18} /> : <Maximize2 size={18} />}</button>
+       <button type="button" className="document-icon-button" aria-label={t("关闭文档阅读")} title={t("关闭文档阅读")} onClick={props.onClose}><X size={19} /></button>
+     </header>
+diff --git a/outputs/client/src/components/TranslatedPage.tsx b/outputs/client/src/components/TranslatedPage.tsx
+index ff5cfaa..3a49a16 100644
+--- a/outputs/client/src/components/TranslatedPage.tsx
++++ b/outputs/client/src/components/TranslatedPage.tsx
+@@ -67,15 +67,17 @@ export function TranslatedPage({ bytes, pageNumber, width, appearance, compareOr
+ }
+ 
+ const SLOT_NOTES: Record<Exclude<PageState, 'done'>, string> = {
+-  queued: '排队翻译中…', running: '正在翻译这一页…', failed: '这一页翻译失败', stopped: '已暂停自动翻译（翻译程序多次结束）',
++  queued: '排队翻译中…', waiting: '翻到这一页时开始翻译', running: '正在翻译这一页…', failed: '这一页翻译失败', stopped: '已暂停自动翻译（翻译程序多次结束）',
+ };
+ 
+ /**
+  * A page slot in the translated view, exactly as large as the original page so continuous
+  * scrolling, page tracking and the 原文｜譯文 switch keep their positions.
+  */
+-export function TranslatedSlotPage({ hash, page, state, width, height, read, appearance, compareOriginal = false, maxPixels }: {
++export function TranslatedSlotPage({ hash, page, state, paragraphs = null, width, height, read, appearance, compareOriginal = false, maxPixels }: {
+   hash: string; page: number; state: PageState; width: number; height?: number;
++  /** Paragraphs translated so far while this page is being translated. */
++  paragraphs?: { done: number; total: number } | null;
+   appearance?: ReaderAppearance; compareOriginal?: boolean; maxPixels?: number;
+   read: (hash: string, page: number) => Promise<{ bytes: Uint8Array; pageNumber: number } | null>;
+ }) {
+@@ -91,6 +93,7 @@ export function TranslatedSlotPage({ hash, page, state, width, height, read, app
+   const colors = appearance ? readerPaper(appearance, compareOriginal) : null;
+   return <div className="translated-slot" data-testid="translated-slot" data-state={state} style={{ width, height, ...(colors && { background: colors.paper, color: colors.ink }) }}>
+     {file ? <TranslatedPage bytes={file.bytes} pageNumber={file.pageNumber} width={width} appearance={appearance} compareOriginal={compareOriginal} maxPixels={maxPixels} />
+-      : !done && <p className="translated-slot-note" role="status">{t(SLOT_NOTES[state])}</p>}
++      : !done && <div className="translated-slot-note" role="status"><p>{t(SLOT_NOTES[state])}</p>
++        {state === 'running' && paragraphs && paragraphs.total > 0 && <p className="translated-slot-progress"><progress max={paragraphs.total} value={paragraphs.done} aria-label={t('这一页翻译进度')} /><span>{t('{0}/{1} 段', [paragraphs.done, paragraphs.total])}</span></p>}</div>}
+   </div>;
+ }
+diff --git a/outputs/client/src/domain/page-translation.ts b/outputs/client/src/domain/page-translation.ts
+index f5f2399..10c9657 100644
+--- a/outputs/client/src/domain/page-translation.ts
++++ b/outputs/client/src/domain/page-translation.ts
+@@ -1,8 +1,38 @@
+ // Rolling page translation (renderer side). The desktop main process runs
+ // pdf2zh; the reader only identifies the document by hash and reports the current page.
+ 
+-export interface PageTranslationStatus { hash: string; done: number[]; running: number[]; failed: number[]; stopped: boolean }
+-export type PageState = 'done' | 'running' | 'queued' | 'failed' | 'stopped';
++export interface PageTranslationStatus {
++  hash: string; done: number[]; running: number[]; failed: number[]; queued?: number[]; stopped: boolean;
++  /** Paragraphs done on the `page`-th (0-based) page of the running batch. */
++  progress?: { page: number; done: number; total: number };
++}
++
++export interface TranslationProgress {
++  /** Pages translated in the whole document. */
++  done: number; total: number;
++  /** The running batch: its pages, its overall fraction, and the page being worked on. */
++  batch: { pages: number[]; fraction: number; page: number | null; paragraphs: { done: number; total: number } | null } | null;
++}
++
++export function translationProgress(status: PageTranslationStatus | null, pageCount: number): TranslationProgress {
++  const done = status ? status.done.filter(page => page >= 0 && page < pageCount).length : 0;
++  const pages = status?.running ?? [];
++  if (!pages.length) return { done, total: pageCount, batch: null };
++  const p = status?.progress;
++  const current = p && p.page < pages.length ? p : null;
++  const within = current && current.total > 0 ? Math.min(1, current.done / current.total) : 0;
++  return {
++    done, total: pageCount,
++    batch: {
++      pages,
++      fraction: current ? (current.page + within) / pages.length : 0,
++      page: current ? pages[current.page] : null,
++      paragraphs: current ? { done: current.done, total: current.total } : null,
++    },
++  };
++}
++/** waiting: not scheduled yet; it is translated once the reader reaches it. */
++export type PageState = 'done' | 'running' | 'queued' | 'waiting' | 'failed' | 'stopped';
+ type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem'>;
+ 
+ const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+@@ -25,7 +55,9 @@ export function pageStatus(status: PageTranslationStatus | null, page: number):
+   if (status?.done.includes(page)) return 'done';
+   if (status?.running.includes(page)) return 'running';
+   if (status?.failed.includes(page)) return 'failed';
+-  return status?.stopped ? 'stopped' : 'queued';
++  if (status?.queued?.includes(page)) return 'queued';
++  if (status?.stopped) return 'stopped';
++  return status?.queued ? 'waiting' : 'queued';
+ }
+ 
+ const defaultStorage = (): Storage | undefined => { try { return globalThis.localStorage; } catch { return undefined; } };
+diff --git a/outputs/client/src/i18n/messages.ts b/outputs/client/src/i18n/messages.ts
+index 716c30f..97acfc2 100644
+--- a/outputs/client/src/i18n/messages.ts
++++ b/outputs/client/src/i18n/messages.ts
+@@ -201,9 +201,20 @@ export const english: Record<string, string> = {
+   "译文": "Translation",
+   "正在翻译这一页…": "Translating this page…",
+   "排队翻译中…": "Queued for translation…",
++  "译文 {0}/{1} 页": "Translated {0}/{1} pages",
++  "正在翻第 {0} 页": "Translating page {0}",
++  "{0}/{1} 段": "{0}/{1} paragraphs",
++  "整份文件翻译进度": "Document translation progress",
++  "这一批翻译进度": "Batch translation progress",
++  "这一页翻译进度": "Page translation progress",
++  "翻到这一页时开始翻译": "Translated when you reach this page",
+   "这一页翻译失败": "This page failed to translate",
+   "重试": "Retry",
+   "背景预先翻译": "Translate ahead in the background",
++  "重新翻译": "Translate again",
++  "这一页": "This page",
++  "整份文件": "Whole document",
++  "确定重新翻译整份文件？": "Translate the whole document again?",
+   "对话字体大小": "Chat text size",
+   "缩小对话字体": "Smaller chat text",
+   "放大对话字体": "Larger chat text",
+diff --git a/outputs/client/src/i18n/traditional.ts b/outputs/client/src/i18n/traditional.ts
+index 1f51197..3f6cc16 100644
+--- a/outputs/client/src/i18n/traditional.ts
++++ b/outputs/client/src/i18n/traditional.ts
+@@ -201,9 +201,20 @@ export const traditional: Record<string, string> = {
+   "译文": "譯文",
+   "正在翻译这一页…": "正在翻譯這一頁…",
+   "排队翻译中…": "排隊翻譯中…",
++  "译文 {0}/{1} 页": "譯文 {0}/{1} 頁",
++  "正在翻第 {0} 页": "正在翻第 {0} 頁",
++  "{0}/{1} 段": "{0}/{1} 段",
++  "整份文件翻译进度": "整份文件翻譯進度",
++  "这一批翻译进度": "這一批翻譯進度",
++  "这一页翻译进度": "這一頁翻譯進度",
++  "翻到这一页时开始翻译": "翻到這一頁時開始翻譯",
+   "这一页翻译失败": "這一頁翻譯失敗",
+   "重试": "重試",
+   "背景预先翻译": "背景預先翻譯",
++  "重新翻译": "重新翻譯",
++  "这一页": "這一頁",
++  "整份文件": "整份文件",
++  "确定重新翻译整份文件？": "確定重新翻譯整份文件？",
+   "对话字体大小": "對話字體大小",
+   "缩小对话字体": "縮小對話字體",
+   "放大对话字体": "放大對話字體",
+diff --git a/outputs/client/src/styles.css b/outputs/client/src/styles.css
+index ed51d9b..044a59c 100644
+--- a/outputs/client/src/styles.css
++++ b/outputs/client/src/styles.css
+@@ -309,7 +309,14 @@ button svg { flex-shrink: 0; }
+ .with-reader .starter-question { min-width: 0; }
+ .app-shell.reader-focused .sidebar, .app-shell.reader-focused .conversation-pane { display: none; }
+ .app-shell.reader-focused .document-pane { flex: 1; width: 100%; padding: 0; position: relative; inset: auto; }
+-.app-shell.reader-focused .topbar { display: none; }
++/* The top bar stays in focused reading: it holds the document settings (topbar-document-tools). */
++.app-shell.reader-focused .topbar { height: 52px; min-height: 52px; padding: 0 16px; }
++.app-shell.reader-focused .topbar-heading { visibility: hidden; }
++.topbar-document-tools, .topbar-reader-tools { display: flex; align-items: center; gap: 9px; flex: none; font-size: 11px; }
++.topbar-document-tools:empty { display: none; }
++.reader-toolbar .reader-settings-label { display: none; }
++.topbar-reader-tools .reader-settings-trigger { width: auto; gap: 6px; padding: 0 9px; font-size: 11px; }
++@media (max-width: 1100px) { .topbar-reader-tools .reader-settings-label, .topbar-reader-tools .reader-figure-button > span { display: none; } }
+ .app-shell.reader-focused .mobile-menu { display: none; }
+ .chat-local-files { flex: none; border-bottom: 1px solid var(--ls-border); font-size: 11px; }
+ .chat-local-files > summary { display: flex; align-items: center; gap: 7px; min-height: 36px; padding: 5px 22px; color: var(--ls-muted); cursor: pointer; list-style: none; }
+@@ -469,7 +476,14 @@ body.pane-resizing iframe, body.pane-resizing canvas { pointer-events: none; }
+ /* Paper and ink come inline from the reader palette, like original pages. */
+ .translated-slot { position: relative; display: flex; align-items: flex-start; justify-content: center; overflow: hidden; }
+ .translated-slot[data-state]:not([data-state="done"]) { align-items: center; outline: 1px dashed color-mix(in srgb, currentColor 25%, transparent); outline-offset: -1px; }
+-.translated-slot-note { margin: 0; font-size: 13px; opacity: .6; }
++.translated-slot-note { margin: 0; font-size: 13px; opacity: .6; text-align: center; }
++.translated-slot-note p { margin: 0 0 6px; }
++.translated-slot-progress { display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 11px; }
++.translated-slot-progress progress { width: 160px; height: 6px; }
++.page-translation-progress { display: flex; flex-direction: column; gap: 2px; margin-left: 4px; font-size: 10px; line-height: 1.2; color: var(--ls-muted); white-space: nowrap; }
++.page-translation-progress-row { display: flex; align-items: center; gap: 6px; }
++.page-translation-progress progress { width: 64px; height: 5px; accent-color: var(--ls-text); }
++@media (max-width: 1100px) { .page-translation-progress-row > span:first-child { display: none; } }
+ .translated-slot .translated-page canvas { box-shadow: none; }
+ .chat-viewport { font-size: calc(16px * var(--chat-font-scale, 1)); }
+ .chat-viewport .user-message > div { font-size: calc(13px * var(--chat-font-scale, 1)); }
+diff --git a/outputs/client/tests/desktop-startup.test.ts b/outputs/client/tests/desktop-startup.test.ts
+index 3b673d3..c91da03 100644
+--- a/outputs/client/tests/desktop-startup.test.ts
++++ b/outputs/client/tests/desktop-startup.test.ts
+@@ -159,6 +159,7 @@ function mainHarness(options: HarnessOptions = {}) {
+       if (id === './local-ollama.cjs') return { startLocalOllama: async () => ({ started: false, stop() {} }), findPortableDataDir: () => options.portableDataDir ?? null, findConfig: () => options.ollamaHost ? 'C:/pack/config/ollama.json' : null, loadConfig: () => ({ host: options.ollamaHost }) };
+       if (id === './page-translation.cjs') return { loadPdf2zhConfig: () => null, createPageTranslation() { throw new Error('not configured'); }, createWorkerProcess() { throw new Error('not configured'); } };
+       if (id === './page-translation-store.cjs') return { createPageTranslationStore() { throw new Error('not configured'); } };
++      if (id === './gpu-load.cjs') return { createGpuLoad: () => async () => null };
+       if (id === './backup-store.cjs') return { createBackupStore: () => ({ list: async () => [], read: async () => '', write: async () => ({}) }) };
+       if (id === './desktop-bridge.cjs') return require('../desktop/desktop-bridge.cjs');
+       if (id === './package.json') return { buildId: 'test-build' };
+diff --git a/outputs/client/tests/gpu-load.test.ts b/outputs/client/tests/gpu-load.test.ts
+new file mode 100644
+index 0000000..2be006d
+--- /dev/null
++++ b/outputs/client/tests/gpu-load.test.ts
+@@ -0,0 +1,18 @@
++﻿import test from 'node:test';
++import assert from 'node:assert/strict';
++import { createRequire } from 'node:module';
++
++const { createGpuLoad, parseUtilisation } = createRequire(import.meta.url)('../desktop/gpu-load.cjs');
++
++test('the busiest GPU counts, and unreadable output is unknown', () => {
++  assert.equal(parseUtilisation('12\r\n57\r\n'), 57);
++  assert.equal(parseUtilisation('[N/A]\n'), null);
++});
++
++test('a missing nvidia-smi is asked about only once', async () => {
++  let calls = 0;
++  const load = createGpuLoad({ run: (_file: string, _args: string[], _options: object, done: Function) => { calls++; done(Object.assign(new Error('missing'), { code: 'ENOENT' }), ''); } });
++  assert.equal(await load(), null);
++  assert.equal(await load(), null);
++  assert.equal(calls, 1);
++});
+diff --git a/outputs/client/tests/page-translation-bridge.test.ts b/outputs/client/tests/page-translation-bridge.test.ts
+index fa5c3e9..73dd075 100644
+--- a/outputs/client/tests/page-translation-bridge.test.ts
++++ b/outputs/client/tests/page-translation-bridge.test.ts
+@@ -28,6 +28,7 @@ function fakeController() {
+     async open(...args: unknown[]) { calls.push(['open', ...args]); },
+     setPage(...args: unknown[]) { calls.push(['setPage', ...args]); },
+     retry(...args: unknown[]) { calls.push(['retry', ...args]); },
++    async retranslate(...args: unknown[]) { calls.push(['retranslate', ...args]); },
+     async read(...args: unknown[]) { calls.push(['read', ...args]); return new Uint8Array([1]); },
+   };
+ }
+@@ -44,8 +45,10 @@ test('valid page translation calls reach the controller', async () => {
+   await call('learn:pt-open', { hash: HASH, bytes: new Uint8Array([1, 2]), pageCount: 15 });
+   await call('learn:pt-page', { hash: HASH, page: 2, auto: true });
+   await call('learn:pt-retry', { hash: HASH, page: 3 });
++  await call('learn:pt-retranslate', { hash: HASH, page: 3, all: true });
++  await assert.rejects(async () => call('learn:pt-retranslate', { hash: HASH, page: 3 }));
+   assert.deepEqual([...(await call('learn:pt-read', { hash: HASH, page: 2 }))], [1]);
+-  assert.deepEqual(controller.calls.map(item => item[0]), ['open', 'setPage', 'retry', 'read']);
++  assert.deepEqual(controller.calls.map(item => item[0]), ['open', 'setPage', 'retry', 'retranslate', 'read']);
+   assert.deepEqual(controller.calls[1], ['setPage', HASH, 2, { auto: true }]);
+ });
+ 
+diff --git a/outputs/client/tests/page-translation-reader.test.ts b/outputs/client/tests/page-translation-reader.test.ts
+index 6dd76e3..7552e8c 100644
+--- a/outputs/client/tests/page-translation-reader.test.ts
++++ b/outputs/client/tests/page-translation-reader.test.ts
+@@ -2,7 +2,7 @@ import test from 'node:test';
+ import assert from 'node:assert/strict';
+ import { createElement } from 'react';
+ import { renderToStaticMarkup } from 'react-dom/server';
+-import { shouldAutoTranslate, documentHash, pageStatus, loadBackgroundTranslation, saveBackgroundTranslation } from '../src/domain/page-translation';
++import { shouldAutoTranslate, documentHash, pageStatus, loadBackgroundTranslation, saveBackgroundTranslation, translationProgress } from '../src/domain/page-translation';
+ import { PageTranslationSwitch, PageTranslationSettings } from '../src/components/PageTranslationSwitch';
+ 
+ test('mostly Chinese documents are not translated automatically', () => {
+@@ -23,6 +23,10 @@ test('page status follows the controller status', () => {
+   assert.equal(pageStatus(status, 3), 'queued');
+   assert.equal(pageStatus({ ...status, stopped: true }, 3), 'stopped');
+   assert.equal(pageStatus(null, 3), 'queued');
++  const scheduled = { ...status, queued: [3] };
++  assert.equal(pageStatus(scheduled, 3), 'queued');
++  assert.equal(pageStatus(scheduled, 9), 'waiting');
++  assert.equal(pageStatus({ ...scheduled, stopped: true }, 9), 'stopped');
+ });
+ 
+ test('background translation is on by default and the choice is remembered', () => {
+@@ -105,3 +109,23 @@ test('a translated page never asks for more canvas pixels than the reader budget
+   assert.ok(letter.width * huge.pixels * letter.height * huge.pixels <= 8_000_000 + 1);
+   assert.equal(translatedRenderScale(letter, 600, 3, 1e12).pixels, (600 / 612) * 2, 'density is capped at 2 like original pages');
+ });
++
++test('progress counts translated pages and the running batch by paragraph', () => {
++  const status = { hash: 'x', done: [0, 1, 2], running: [4, 5, 6], failed: [], stopped: false, progress: { page: 1, done: 3, total: 4 } };
++  const progress = translationProgress(status, 92);
++  assert.equal(progress.done, 3);
++  assert.equal(progress.total, 92);
++  assert.deepEqual(progress.batch?.paragraphs, { done: 3, total: 4 });
++  assert.equal(progress.batch?.page, 5);
++  assert.equal(progress.batch?.fraction, (1 + 3 / 4) / 3);
++  assert.equal(translationProgress({ ...status, running: [] }, 92).batch, null);
++  assert.equal(translationProgress(null, 10).done, 0);
++});
++
++test('the toolbar shows the document and batch progress', () => {
++  const progress = translationProgress({ hash: 'x', done: [0, 1], running: [2, 3], failed: [], stopped: false, progress: { page: 0, done: 5, total: 20 } }, 40);
++  const markup = render({ ...controls('running'), onRetranslate: noop, progress });
++  assert.match(markup, /譯文 2\/40 頁/);
++  assert.match(markup, /正在翻第 3–4 頁/);
++  assert.match(markup, /5\/20 段/);
++});
+\ No newline at end of file
+diff --git a/outputs/client/tests/page-translation-store.test.ts b/outputs/client/tests/page-translation-store.test.ts
+index c680b98..9f733f6 100644
+--- a/outputs/client/tests/page-translation-store.test.ts
++++ b/outputs/client/tests/page-translation-store.test.ts
+@@ -99,3 +99,23 @@ test('concurrent index updates for one document are all kept', async () => {
+     assert.deepEqual(reopened.failed, [20, 21]);
+   } finally { close(); }
+ });
++
++test('clearing pages forgets them and deletes batch files nothing refers to', async () => {
++  const dir = folder();
++  try {
++    const store = createPageTranslationStore({ directory: dir.directory, limitBytes: 1e9 });
++    await store.open(hash, source);
++    const one = store.batchPath(hash, [0]), rest = store.batchPath(hash, [1, 2]);
++    writeFileSync(one, 'A'); writeFileSync(rest, 'B');
++    await store.recordBatch(hash, [0], one); await store.recordBatch(hash, [1, 2], rest);
++    await store.clear(hash, [1]);
++    assert.deepEqual((await store.open(hash)).done, [0, 2]);
++    assert.equal(existsSync(rest), true);
++    await store.clear(hash, [2]);
++    assert.equal(existsSync(rest), false);
++    await store.clear(hash, null);
++    assert.deepEqual((await store.open(hash)).done, []);
++    assert.equal(existsSync(one), false);
++    assert.equal(existsSync(store.sourcePath(hash)), true);
++  } finally { dir.close(); }
++});
+\ No newline at end of file
+diff --git a/outputs/client/tests/page-translation.test.ts b/outputs/client/tests/page-translation.test.ts
+index 1ed2cfb..47c4031 100644
+--- a/outputs/client/tests/page-translation.test.ts
++++ b/outputs/client/tests/page-translation.test.ts
+@@ -24,12 +24,15 @@ function memoryStore(initial: Record<string, number[]> = {}) {
+     async recordBatch(hash: string, pages: number[]) { for (const page of pages) get(done, hash).add(page); },
+     async recordFailure(hash: string, pages: number[]) { for (const page of pages) get(failed, hash).add(page); },
+     async clearFailure(hash: string, page: number) { get(failed, hash).delete(page); },
++    cleared: [] as Array<[string, number[] | null]>,
++    async clear(hash: string, pages: number[] | null) { this.cleared.push([hash, pages]); if (pages === null) { get(done, hash).clear(); get(failed, hash).clear(); } else for (const page of pages) { get(done, hash).delete(page); get(failed, hash).delete(page); } },
+     async readPage(hash: string, page: number) { return get(done, hash).has(page) ? { bytes: new Uint8Array([page]), pageNumber: 1 } : null; },
+     async prune() { return 0; },
+   };
+ }
+ 
+-function harness({ store = memoryStore(), busy = false, visible = true } = {}) {
++function harness({ store = memoryStore(), busy = false, visible = true, gpuLoad = null as null | (() => Promise<number | null>) } = {}) {
++  const timers: Array<() => void> = [];
+   const workers: any[] = [];
+   const statuses: any[] = [];
+   const logs: any[] = [];
+@@ -45,9 +48,9 @@ function harness({ store = memoryStore(), busy = false, visible = true } = {}) {
+     workers.push(worker);
+     return worker;
+   };
+-  const controller = createPageTranslation({ store, startWorker, isBusy: () => state.busy, isVisible: () => state.visible, onStatus: (status: any) => statuses.push(status), log: (event: string, data?: any) => logs.push([event, data]), now: () => state.now });
++  const controller = createPageTranslation({ store, startWorker, isBusy: () => state.busy, isVisible: () => state.visible, onStatus: (status: any) => statuses.push(status), log: (event: string, data?: any) => logs.push([event, data]), now: () => state.now, gpuLoad, setTimer: (run: () => void) => { timers.push(run); return 0; } });
+   const requests = () => workers.flatMap(worker => worker.sent.filter((message: any) => message.pages));
+-  return { controller, workers, statuses, logs, state, requests, worker: () => workers[workers.length - 1] };
++  return { controller, workers, statuses, logs, state, requests, timers, worker: () => workers[workers.length - 1] };
+ }
+ 
+ async function ready(h: ReturnType<typeof harness>) { await settle(); await h.worker().reply({ ready: true }); }
+@@ -327,3 +330,98 @@ test('a portable setup keeps the worker caches in its own home folder', () => {
+     assert.equal(options.env.OTHER, '1');
+   } finally { rmSync(base, { recursive: true, force: true }); }
+ });
++
++test('re-translating a page forgets it and translates it again first', async () => {
++  const store = memoryStore({ [A]: [0, 1, 2, 3, 4] });
++  const h = harness({ store });
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 1, { auto: true });
++  await ready(h);
++  await h.worker().reply({ id: last(h.requests()).id, ok: true });
++  await h.controller.retranslate(A, 1, { all: false }); await settle();
++  assert.deepEqual(store.cleared, [[A, [1]]]);
++  assert.deepEqual(last(h.requests()).pages, [1]);
++  assert.equal(last(h.statuses).done.includes(1), false);
++});
++
++test('re-translating the document cancels the running batch and does not save it', async () => {
++  const store = memoryStore();
++  const h = harness({ store });
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  const first = last(h.requests());
++  await h.controller.retranslate(A, 0, { all: true }); await settle();
++  assert.ok(h.worker().sent.some((message: any) => message.cancel === first.id));
++  // The worker finished before it saw the cancel: the old result is thrown away.
++  await h.worker().reply({ id: first.id, ok: true });
++  assert.deepEqual(last(h.statuses).done, []);
++  assert.deepEqual(last(h.requests()).pages, [0]);
++  assert.deepEqual(store.cleared, [[A, null], [A, []]]);
++});
++test('the status lists the pages that will be translated without the reader moving', async () => {
++  const h = harness({ store: memoryStore({ [A]: [1] }) });
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  assert.deepEqual(last(h.statuses).queued, [0, 2, 3, 4]);
++  h.controller.setPage(A, 10, { auto: false });
++  assert.deepEqual(last(h.statuses).queued, [10]);
++  h.controller.idle(A);
++  assert.deepEqual(last(h.statuses).queued, []);
++});
++test('a chat answer stops the running batch and the batch runs again afterwards', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  const first = last(h.requests());
++  h.state.busy = true;
++  h.controller.yieldToChat();
++  assert.ok(h.worker().sent.some((message: any) => message.cancel === first.id));
++  await h.worker().reply({ id: first.id, ok: false, error: 'cancelled', cancelled: true });
++  assert.equal(h.requests().length, 1);
++  assert.deepEqual(last(h.statuses).failed, []);
++  h.state.busy = false; h.controller.kick(); await settle();
++  assert.deepEqual(last(h.requests()).pages, [0, 1, 2]);
++});
++
++test('with the window done and the GPU idle, translation continues through the document', async () => {
++  const h = harness({ store: memoryStore({ [A]: [0, 1, 2, 3, 4] }), gpuLoad: async () => 3 });
++  await h.controller.open(A, new Uint8Array(), 12);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h); await settle();
++  assert.deepEqual(last(h.requests()).pages, [5, 6, 7]);
++  // Turning a page inside the done window keeps the batch ahead running.
++  h.controller.setPage(A, 1, { auto: true });
++  assert.equal(h.worker().sent.some((message: any) => message.cancel), false);
++  // A page with untranslated neighbours takes priority again.
++  h.controller.setPage(A, 9, { auto: true });
++  assert.ok(h.worker().sent.some((message: any) => message.cancel === last(h.requests()).id));
++});
++
++test('a busy GPU holds background batches but not the page the reader waits for', async () => {
++  let load = 90;
++  const h = harness({ gpuLoad: async () => load });
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true }); await settle();
++  assert.equal(h.workers.length, 0);
++  assert.ok(h.logs.some(([event, data]) => event === 'page-translation-waiting' && data?.reason === 'gpu'));
++  h.controller.setPage(A, 3, { auto: false }); await ready(h);
++  assert.deepEqual(last(h.requests()).pages, [3]);
++  await h.worker().reply({ id: last(h.requests()).id, ok: true });
++  load = 5; h.state.now += 60_000;
++  h.controller.setPage(A, 3, { auto: true }); await settle();
++  assert.deepEqual(last(h.requests()).pages, [4, 5, 6]);
++});
++test('paragraph progress from the worker reaches the status of the running batch', async () => {
++  const h = harness();
++  await h.controller.open(A, new Uint8Array(), 92);
++  h.controller.setPage(A, 0, { auto: true });
++  await ready(h);
++  const request = last(h.requests());
++  await h.worker().reply({ id: request.id, progress: { page: 1, pages: 3, done: 4, total: 9 } });
++  assert.deepEqual(last(h.statuses).progress, { page: 1, done: 4, total: 9 });
++  assert.deepEqual(last(h.statuses).running, [0, 1, 2]);
++  await h.worker().reply({ id: request.id, ok: true });
++  assert.equal(last(h.statuses).progress, undefined);
++});
+\ No newline at end of file
+-- 
+2.56.0.windows.4
+

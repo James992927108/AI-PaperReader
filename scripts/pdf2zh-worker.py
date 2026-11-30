@@ -5,6 +5,8 @@ talks to it over stdin/stdout, one JSON object per line (UTF-8):
 
   worker -> {"ready": true}                       once the layout model is loaded
   main   -> {"id", "source", "pages", "output"}   pages are 0-based; absolute paths
+  worker -> {"id", "progress": {"page", "pages", "done", "total"}}
+                                                   paragraphs done on the page-th (0-based) of the batch's pages
   worker -> {"id", "ok": true}                     "output" holds only the requested pages, in order
   worker -> {"id", "ok": false, "error", "cancelled"}
   main   -> {"cancel": id}                         cancel a running or queued request
@@ -89,7 +91,16 @@ class Worker:
             if event.is_set():
                 raise RuntimeError("cancelled before start")
             stream = Path(request["source"]).read_bytes()
-            mono, _dual = self._translate(stream=stream, pages=list(request["pages"]), thread=1, cancellation_event=event)
+            pages = list(request["pages"])
+            page = -1
+
+            def progress(done, total):
+                nonlocal page
+                if done == 0:
+                    page += 1
+                self._out({"id": request_id, "progress": {"page": max(page, 0), "pages": len(pages), "done": done, "total": total}})
+
+            mono, _dual = self._translate(stream=stream, pages=pages, thread=1, cancellation_event=event, progress=progress)
             Path(temporary).write_bytes(self._select(mono, request["pages"]))
             os.replace(temporary, output)
             self._out({"id": request_id, "ok": True})
@@ -125,11 +136,11 @@ def main():
     prompt = Template(prompt_path.read_text(encoding="utf-8"))
     service = "ollama:" + config["model"]
 
-    def translate(stream, pages, thread, cancellation_event):
+    def translate(stream, pages, thread, cancellation_event, progress=None):
         return translate_stream(
             stream=stream, pages=pages, lang_in=config["langIn"], lang_out=config["langOut"],
             service=service, thread=thread, model=model, prompt=prompt,
-            cancellation_event=cancellation_event,
+            cancellation_event=cancellation_event, paragraph_progress=progress,
         )
 
     sys.stdin.reconfigure(encoding="utf-8")
