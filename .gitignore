@@ -20,3 +20,6 @@
 # Python bytecode from scripts/tests
 __pycache__/
 .superpowers/
+
+# Author names for the pack-share scan; publishing them would defeat its purpose.
+config/private-scan.txt

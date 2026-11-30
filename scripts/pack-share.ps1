@@ -1,13 +1,15 @@
-﻿# 打包給同事：解壓縮就能用，不用安裝。產生兩個 zip，解壓到同一個資料夾：
+﻿# 打包給同事：不用安裝。產生一個可直接執行的資料夾，整個複製到任何位置，執行 start.cmd：
+#   AI-PaperReader-vX.Y.Z\             程式＋模型，真正的檔案（不是 hard link），在裡面執行不會動到本機開發用的檔案
+# 加 -Zip 另外產生兩個 zip（寄送或放網路磁碟用；解壓到同一個資料夾）：
 #   AI-PaperReader-program-vX.Y.Z.zip  Eatastar、Ollama、Python 與 pdf2zh、設定與啟動腳本（常更新）
 #   AI-PaperReader-models-vX.Y.Z.zip   Ollama 模型（幾乎不變，更新程式時不用重下載）
 #
 # 不帶個人資料：data、logs、papers、downloads、src、apps\eatastar-prev 都不打包。
 # 換路徑也能用：Python 用獨立的執行環境（不是 venv），所有設定用相對路徑；
-# 資料寫在解壓縮後的 data\（config\portable.json 讓 start.ps1 這樣做），不靠 junction。
+# 資料寫在資料夾裡的 data\（config\portable.json 讓 start.ps1 這樣做），不靠 junction。
 #
-# 用法：powershell -ExecutionPolicy Bypass -File scripts\pack-share.ps1 [-Out D:\share]
-param([string]$Out = '')
+# 用法：powershell -ExecutionPolicy Bypass -File scripts\pack-share.ps1 [-Out D:\share] [-Zip]
+param([string]$Out = '', [switch]$Zip)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\share-lib.ps1"
 $Root = Split-Path -Parent $PSScriptRoot
@@ -65,15 +67,15 @@ New-Item -ItemType Directory -Force "$Program\logs", "$Program\data\MarginChat" 
 Write-Utf8 "$Program\使用說明.txt" @"
 AI-PaperReader v$version（可攜版）
 
-1. 把 program 和 models 兩個 zip 解壓縮到同一個資料夾（例如 D:\AI-PaperReader）。
-2. 執行 start.cmd。第一次開啟模型要載入約 10–30 秒。
+1. 把整個資料夾複製到電腦上（例如 D:\AI-PaperReader）。拿到的是兩個 zip 時，解壓縮到同一個資料夾。
+2. 執行資料夾裡的 start.cmd（不要只複製 start.cmd 出來）。第一次開啟模型要載入約 10–30 秒。
 3. 開 PDF 就能閱讀、提問；英文 PDF 會在背景先翻譯後面幾頁，工具列「原文｜譯文」切換。
 
 - 對話、批註、開過的 PDF 與譯文都在 data\ 底下（直接開 apps\eatastar 裡的 exe 也一樣）。
   另外只有 Ollama 的金鑰（%USERPROFILE%\.ollama，幾 KB）與暫存檔（%TEMP%）會寫在資料夾外。
 - 用完執行 stop.cmd 釋放顯示卡記憶體。
 - 本機 Ollama 用 11435 埠，不會和你自己裝的 Ollama（11434）衝突。
-- 更新程式：先刪除 apps\ 資料夾，再把新的 program zip 解壓縮到同一個位置；data\ 與模型不受影響。
+- 更新程式：先刪除 apps\ 資料夾，再把新版的 apps\、scripts\、config\ 與 start.cmd 複製過來（或解壓新的 program zip）；data\ 與模型不受影響。
 - 需要 Windows 10/11 64 位元；有 NVIDIA 顯示卡會快很多，沒有也能用（較慢）。
 "@
 
@@ -83,17 +85,34 @@ Copy-OllamaModels "$Root\models\ollama" "$Models\models\ollama"
 
 # 3. 檢查：不能有個人資料或作者電腦的路徑
 "檢查個人資料…"
-$patterns = '[redacted]', 'Users\[redacted]', 'Users/[redacted]', '[redacted]','[redacted]', 'AnthonyTeng', '[redacted]', 'Anthony-Personal', '\papers\'
+# The author's own names stay in an untracked file: listing them here would publish them.
+$privateList = "$Root\config\private-scan.txt"
+if (-not (Test-Path $privateList)) { throw "找不到 $privateList（一行一個要擋下的字樣，例如帳號、電腦名稱、公司名稱；這個檔不進 git）" }
+$patterns = @(Get-Content $privateList -Encoding UTF8 | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') }) + '\papers\'
 $hits = node "$PSScriptRoot\scan-strings.mjs" $Stage @patterns
 if ($LASTEXITCODE -ne 0) { $hits; throw '打包內容含個人資料或作者路徑，已停止。' }
 
-# 4. 壓縮（模型本身已量化，不再壓縮）
-$programZip = "$Out\AI-PaperReader-program-v$version.zip"
-$modelsZip = "$Out\AI-PaperReader-models-v$version.zip"
-Remove-Item $programZip, $modelsZip -ErrorAction SilentlyContinue
-# Windows tar.exe crashes on this tree (non-ANSI file names), so zip with .NET.
-Add-Type -AssemblyName System.IO.Compression
-New-ZipFromFolder "$Stage\program\AI-PaperReader" $programZip ([IO.Compression.CompressionLevel]::Optimal)
-New-ZipFromFolder "$Stage\models\AI-PaperReader" $modelsZip ([IO.Compression.CompressionLevel]::NoCompression)
+# 4. 可直接執行的資料夾。Real copies, not the staging hard links: running the copy writes
+#    caches next to its files, and a hard link would carry those writes back into this project.
+$Folder = "$Out\AI-PaperReader-v$version"
+"複製資料夾…"
+if (Test-Path $Folder) { Remove-Item $Folder -Recurse -Force }
+foreach ($part in "$Stage\program\AI-PaperReader", "$Stage\models\AI-PaperReader") {
+    robocopy $part $Folder /E /NFL /NDL /NJH /NJS /NP /R:2 /W:1 | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "複製到 $Folder 失敗（robocopy $LASTEXITCODE）" }
+}
+$size = (Get-ChildItem $Folder -Recurse -File -Force | Measure-Object Length -Sum).Sum
+'{0}  {1:N1} GB' -f $Folder, ($size / 1GB)
+
+# 5. 壓縮（-Zip；模型本身已量化，不再壓縮）
+if ($Zip) {
+    $programZip = "$Out\AI-PaperReader-program-v$version.zip"
+    $modelsZip = "$Out\AI-PaperReader-models-v$version.zip"
+    Remove-Item $programZip, $modelsZip -ErrorAction SilentlyContinue
+    # Windows tar.exe crashes on this tree (non-ANSI file names), so zip with .NET.
+    Add-Type -AssemblyName System.IO.Compression
+    New-ZipFromFolder "$Stage\program\AI-PaperReader" $programZip ([IO.Compression.CompressionLevel]::Optimal)
+    New-ZipFromFolder "$Stage\models\AI-PaperReader" $modelsZip ([IO.Compression.CompressionLevel]::NoCompression)
+    Get-Item $programZip, $modelsZip | ForEach-Object { '{0}  {1:N1} GB' -f $_.FullName, ($_.Length / 1GB) }
+}
 Remove-Item $Stage -Recurse -Force
-Get-Item $programZip, $modelsZip | ForEach-Object { '{0}  {1:N1} GB' -f $_.FullName, ($_.Length / 1GB) }

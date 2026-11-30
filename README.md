@@ -112,10 +112,13 @@ E2E 涵蓋：開 PDF 後背景翻譯開始、原文｜譯文切換停在同一�
 
 ```powershell
 stop.cmd   # 先關閉 Eatastar 與 Ollama
-powershell -ExecutionPolicy Bypass -File scripts\pack-share.ps1   # 輸出到 downloads\share\
+powershell -ExecutionPolicy Bypass -File scripts\pack-share.ps1        # 輸出到 downloads\share\
+powershell -ExecutionPolicy Bypass -File scripts\pack-share.ps1 -Zip   # 另外產生兩個 zip
 ```
 
-產生兩個 zip，同事解壓到同一個資料夾、執行 `start.cmd` 就能用：
+產生 `downloads\share\AI-PaperReader-vX.Y.Z\`（約 12.6 GB，程式＋模型）。把整個資料夾複製到同事電腦的任何位置，執行裡面的 `start.cmd` 就能用。裡面是真正的檔案，不是 hard link，在這份資料夾裡執行不會動到本機開發用的檔案。只複製 `start.cmd` 出來執行時，它會提示要複製整個資料夾。
+
+寄送或放網路磁碟時用 `-Zip`（很多小檔案的資料夾在網路上複製很慢），同事解壓到同一個資料夾：
 
 | 檔案 | 內容 | 大小 |
 |---|---|---|
@@ -185,4 +188,4 @@ powershell -ExecutionPolicy Bypass -File scripts\pack-share.ps1   # 輸出到 do
 
 1. 關閉 Eatastar，執行 `stop.cmd`。
 2. 刪除上表 4 個 junction（只刪連結，不會刪到 `data\`）。
-3. 刪除整個專案資料夾（`D:\Anthony-Personal\AI-PaperReader`）。
+3. 刪除整個專案資料夾（這個 README 所在的資料夾）。
