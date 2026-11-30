@@ -1,0 +1,14 @@
+# 翻譯時保留英文、不翻譯的術語，一行一個；# 開頭的行是註解。
+# 改完存檔，下一批翻譯就會套用（不用重開）。已翻好的頁要「重新翻譯」才會變。
+# 全大寫縮寫（BMC、PCIe）、CamelCase、含數字或底線的識別字（x86_64、EDK2）、0x 開頭的數字
+# 不用列在這裡，程式會自動保留。這裡放的是看起來像一般英文單字的術語。
+# 一般動詞（build、merge、patch）不建議放：論文裡當動詞用時也會整句留下英文。
+POST code
+Redfish
+race condition
+handshake
+payload
+polling
+timeout
+endpoint
+rebase

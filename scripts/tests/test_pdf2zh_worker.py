@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import tempfile
 import threading
@@ -53,6 +54,24 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(reports[2], {"page": 0, "pages": 2, "done": 2, "total": 2})
         self.assertEqual(reports[-1], {"page": 1, "pages": 2, "done": 1, "total": 5})
         self.assertEqual(self.messages[-1], {"id": "a", "ok": True})
+
+    def test_paragraphs_of_requested_pages_are_written_beside_the_batch(self):
+        item = {"src": "Hello", "dst": "你好", "box": [72, 600, 300, 620]}
+
+        def fake(paragraphs, **kwargs):
+            paragraphs(2, [item], 612, 792)
+            paragraphs(9, [item], 612, 792)  # not requested
+            return b"MONO", b"DUAL"
+        Worker(translate=fake, out=self.messages.append, select=keep).handle(self.request(pages=[2, 3]))
+        saved = json.loads(Path(self.dir.name, "batch-3-3.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved, {"schemaVersion": 1, "pages": {"2": {"width": 612, "height": 792, "paragraphs": [item]}}})
+        self.assertEqual(self.messages[-1], {"id": "a", "ok": True})
+
+    def test_term_list_is_read_with_bom_and_missing_file_means_none(self):
+        path = Path(self.dir.name, "terms.txt")
+        path.write_text("﻿POST code\n", encoding="utf-8")
+        self.assertEqual(module.load_terms(path, str.splitlines), ["POST code"])
+        self.assertEqual(module.load_terms(Path(self.dir.name, "none.txt"), str.splitlines), [])
 
     def test_failure_is_reported_not_raised(self):
         def fake(**kwargs):

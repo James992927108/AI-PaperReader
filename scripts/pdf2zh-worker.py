@@ -7,7 +7,9 @@ talks to it over stdin/stdout, one JSON object per line (UTF-8):
   main   -> {"id", "source", "pages", "output"}   pages are 0-based; absolute paths
   worker -> {"id", "progress": {"page", "pages", "done", "total"}}
                                                    paragraphs done on the page-th (0-based) of the batch's pages
-  worker -> {"id", "ok": true}                     "output" holds only the requested pages, in order
+  worker -> {"id", "ok": true}                     "output" holds only the requested pages, in order;
+                                                   "output" with .json instead of .pdf holds each page's
+                                                   paragraphs (see paragraphs_document)
   worker -> {"id", "ok": false, "error", "cancelled"}
   main   -> {"cancel": id}                         cancel a running or queued request
 
@@ -34,6 +36,27 @@ def parse_line(line):
     except ValueError:
         return None
     return message if isinstance(message, dict) else None
+
+
+def load_terms(path, parse):
+    """The user's term list; none when the file is missing or unreadable."""
+    try:
+        return parse(Path(path).read_text(encoding="utf-8-sig"))
+    except OSError:
+        return []
+
+
+def paragraphs_path(output):
+    """batch-1-3.pdf -> batch-1-3.json"""
+    return str(Path(output).with_suffix(".json"))
+
+
+def paragraphs_document(texts, pages):
+    """{"schemaVersion": 1, "pages": {"<0-based page>": {"width", "height", "paragraphs": [{src, dst, box}]}}}
+
+    Only requested pages are kept; a page pdf2zh did not lay out (for example an OCR page) is absent.
+    """
+    return {"schemaVersion": 1, "pages": {str(page): texts[page] for page in pages if page in texts}}
 
 
 def select_pages(data, pages):
@@ -100,7 +123,16 @@ class Worker:
                     page += 1
                 self._out({"id": request_id, "progress": {"page": max(page, 0), "pages": len(pages), "done": done, "total": total}})
 
-            mono, _dual = self._translate(stream=stream, pages=pages, thread=1, cancellation_event=event, progress=progress)
+            texts = {}
+
+            def paragraphs(page_number, items, width, height):
+                texts[page_number] = {"width": width, "height": height, "paragraphs": items}
+
+            mono, _dual = self._translate(stream=stream, pages=pages, thread=1, cancellation_event=event, progress=progress, paragraphs=paragraphs)
+            # The paragraphs file is written first: a batch PDF that exists always has it.
+            sidecar = paragraphs_path(output)
+            Path(sidecar + ".tmp").write_text(json.dumps(paragraphs_document(texts, request["pages"]), ensure_ascii=False), encoding="utf-8")
+            os.replace(sidecar + ".tmp", sidecar)
             Path(temporary).write_bytes(self._select(mono, request["pages"]))
             os.replace(temporary, output)
             self._out({"id": request_id, "ok": True})
@@ -130,17 +162,21 @@ def main():
     from string import Template
     from pdf2zh.doclayout import ModelInstance, OnnxModel
     from pdf2zh.high_level import translate_stream
+    from pdf2zh import terms
 
     model = OnnxModel.load_available()
     ModelInstance.value = model
     prompt = Template(prompt_path.read_text(encoding="utf-8"))
     service = "ollama:" + config["model"]
+    terms_path = (config_path.parent / config.get("terms", "terms.txt")).resolve()
 
-    def translate(stream, pages, thread, cancellation_event, progress=None):
+    def translate(stream, pages, thread, cancellation_event, progress=None, paragraphs=None):
+        # Read for every batch, so edits to the term list apply without restarting Eatastar.
+        terms.set_user_terms(load_terms(terms_path, terms.read_terms_file))
         return translate_stream(
             stream=stream, pages=pages, lang_in=config["langIn"], lang_out=config["langOut"],
             service=service, thread=thread, model=model, prompt=prompt,
-            cancellation_event=cancellation_event, paragraph_progress=progress,
+            cancellation_event=cancellation_event, paragraph_progress=progress, paragraph_texts=paragraphs,
         )
 
     sys.stdin.reconfigure(encoding="utf-8")

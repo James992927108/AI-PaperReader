@@ -1,0 +1,1357 @@
+From 83faffb12a808dfcd7303ccf7171216563583551 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Mon, 30 Nov 2026 15:09:33 +0800
+Subject: [PATCH] Translation views: bilingual strips and tap; layout switch;
+ selectable translation
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Translation switch is 原文｜譯文｜對照｜點譯. 對照 keeps the original page as
+  strips cut at blank rows and columns, each followed by its paragraphs'
+  translations; 點譯 shows a tapped paragraph's translation below it
+- Paragraphs come from the worker's batch-a-b.json (readParagraphs, IPC
+  learn:pt-paragraphs); pages not yet translated show the original and fill in
+- Translated pages get a pdf.js text layer, so the translation can be selected
+- Top bar layout switch [聊天｜並排｜閱讀] replaces the scattered toggles;
+  翻譯 merges into 閱讀設定 while a document is open
+- Progress shows a percentage; chat text size has A-/A+ and Ctrl+wheel
+- E2E: bilingual and tap views, selectable translation, percentage
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/desktop-bridge.cjs     |   3 +-
+ .../client/desktop/page-translation-store.cjs |  16 +-
+ outputs/client/desktop/page-translation.cjs   |   1 +
+ outputs/client/desktop/preload.cjs            |   1 +
+ outputs/client/e2e/app.ts                     |   2 +-
+ outputs/client/e2e/chat-font.spec.ts          |   4 +-
+ outputs/client/e2e/page-translation.spec.ts   |  29 +++
+ outputs/client/src/App.tsx                    |  37 +++-
+ outputs/client/src/adapters/desktop.ts        |   1 +
+ .../src/components/BandedBilingualPage.tsx    | 172 ++++++++++++++++++
+ .../client/src/components/BilingualPage.tsx   |  73 ++++++++
+ .../client/src/components/DocumentReader.tsx  |  61 ++++---
+ .../src/components/PageTranslationSwitch.tsx  |  22 ++-
+ .../client/src/components/ReaderToolbar.tsx   |   7 +-
+ .../client/src/components/TranslatedPage.tsx  |  33 +++-
+ outputs/client/src/domain/bilingual-layout.ts | 104 +++++++++++
+ outputs/client/src/domain/page-translation.ts |  26 +++
+ outputs/client/src/i18n/messages.ts           |  20 ++
+ outputs/client/src/i18n/traditional.ts        |  20 ++
+ outputs/client/src/styles.css                 |  22 ++-
+ outputs/client/tests/bilingual-layout.test.ts |  53 ++++++
+ .../tests/page-translation-reader.test.ts     |  29 ++-
+ .../tests/page-translation-store.test.ts      |  31 +++-
+ outputs/client/tests/page-translation.test.ts |  13 +-
+ 24 files changed, 719 insertions(+), 61 deletions(-)
+ create mode 100644 outputs/client/src/components/BandedBilingualPage.tsx
+ create mode 100644 outputs/client/src/components/BilingualPage.tsx
+ create mode 100644 outputs/client/src/domain/bilingual-layout.ts
+ create mode 100644 outputs/client/tests/bilingual-layout.test.ts
+
+diff --git a/outputs/client/desktop/desktop-bridge.cjs b/outputs/client/desktop/desktop-bridge.cjs
+index 25e1271..f11a473 100644
+--- a/outputs/client/desktop/desktop-bridge.cjs
++++ b/outputs/client/desktop/desktop-bridge.cjs
+@@ -4,7 +4,7 @@ const { randomUUID } = require('node:crypto');
+ // indexes; paths and worker arguments stay in the main process.
+ const PAGE_TRANSLATION_HASH = /^[a-f0-9]{64}$/;
+ const PAGE_TRANSLATION_MAX_BYTES = 150 * 1024 * 1024;
+-const PAGE_TRANSLATION_CHANNELS = ['open', 'page', 'retry', 'read', 'idle'];
++const PAGE_TRANSLATION_CHANNELS = ['open', 'page', 'retry', 'retranslate', 'read', 'paragraphs', 'idle'];
+ 
+ function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, pageTranslation = null, timeoutMs = 15000, onLocale = () => {}, log = () => {} }) {
+   let ready = false;
+@@ -70,6 +70,7 @@ function installDesktopBridge({ ipcMain, window, isLocalPage, backupStore, pageT
+       pageTranslation.idle(hash);
+     });
+     ipcMain.handle('learn:pt-read', (event, value) => { const { hash, page } = pageRequest(event, value); return pageTranslation.read(hash, page); });
++    ipcMain.handle('learn:pt-paragraphs', (event, value) => { const { hash, page } = pageRequest(event, value); return pageTranslation.readParagraphs(hash, page); });
+   }
+   return {
+     sendPageTranslationStatus(status) { window.webContents.send('learn:pt-status', status); },
+diff --git a/outputs/client/desktop/page-translation-store.cjs b/outputs/client/desktop/page-translation-store.cjs
+index 27f959d..030ffea 100644
+--- a/outputs/client/desktop/page-translation-store.cjs
++++ b/outputs/client/desktop/page-translation-store.cjs
+@@ -3,6 +3,8 @@
+  *
+  *   <directory>/<sha256>/source.pdf            the original, verified against its hash
+  *   <directory>/<sha256>/batch-<a>-<b>.pdf     translated pages a..b (1-based) only, in order
++ *   <directory>/<sha256>/batch-<a>-<b>.json    those pages' paragraphs { schemaVersion, pages: {page: {width, height, paragraphs}} };
++ *                                              missing for batches made before paragraphs were recorded
+  *   <directory>/<sha256>/index.json            { schemaVersion, lastOpened, pages: {page: file}, failed }
+  *
+  * Pages in the API are 0-based. The store can be regenerated, so it is not part of backups.
+@@ -13,6 +15,7 @@ const { createHash, randomUUID } = require('node:crypto');
+ 
+ const HASH = /^[a-f0-9]{64}$/;
+ const BATCH = /^batch-(\d+)-(\d+)\.pdf$/;
++const BATCH_TEXT = /^(batch-\d+-\d+)\.json$/;
+ 
+ function createPageTranslationStore({ directory, limitBytes, now = Date.now }) {
+   const folder = hash => {
+@@ -89,7 +92,8 @@ function createPageTranslationStore({ directory, limitBytes, now = Date.now }) {
+       });
+       const used = new Set(Object.values(index.pages));
+       for (const name of await fs.readdir(folder(hash))) {
+-        if (BATCH.test(name) && !used.has(name)) await fs.rm(join(folder(hash), name), { force: true });
++        const text = BATCH_TEXT.exec(name);
++        if ((BATCH.test(name) && !used.has(name)) || (text && !used.has(text[1] + '.pdf'))) await fs.rm(join(folder(hash), name), { force: true });
+       }
+     },
+     /** The batch file holding `page` and that page's 1-based number inside it. */
+@@ -100,6 +104,16 @@ function createPageTranslationStore({ directory, limitBytes, now = Date.now }) {
+       try { return { bytes: new Uint8Array(await fs.readFile(join(folder(hash), name))), pageNumber: page + 2 - Number(match[1]) }; }
+       catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+     },
++    /** `page`'s translated paragraphs, or null when the page is not translated or its batch has no paragraphs file. */
++    async readParagraphs(hash, page) {
++      const name = (await readIndex(hash)).pages[page];
++      if (typeof name !== 'string' || !BATCH.test(name)) return null;
++      try {
++        const saved = JSON.parse(await fs.readFile(join(folder(hash), name.replace(/\.pdf$/, '.json')), 'utf8'));
++        const entry = saved?.schemaVersion === 1 ? saved.pages?.[String(page)] : null;
++        return entry && Array.isArray(entry.paragraphs) ? entry : null;
++      } catch (error) { if (error.code === 'ENOENT' || error instanceof SyntaxError) return null; throw error; }
++    },
+     async prune(keepHash) {
+       let entries;
+       try { entries = (await fs.readdir(directory, { withFileTypes: true })).filter(entry => entry.isDirectory() && HASH.test(entry.name)); }
+diff --git a/outputs/client/desktop/page-translation.cjs b/outputs/client/desktop/page-translation.cjs
+index 6062c43..8e76565 100644
+--- a/outputs/client/desktop/page-translation.cjs
++++ b/outputs/client/desktop/page-translation.cjs
+@@ -251,6 +251,7 @@ function createPageTranslation({ store, startWorker, isBusy, isVisible, onStatus
+       doc.auto = false; doc.wanted = null;
+       cancelIfStale(); emit();
+     },
++    readParagraphs(hash, page) { return store.readParagraphs(hash, page); },
+     async read(hash, page) {
+       const result = await store.readPage(hash, page);
+       const doc = docs.get(hash);
+diff --git a/outputs/client/desktop/preload.cjs b/outputs/client/desktop/preload.cjs
+index 86d329c..997d751 100644
+--- a/outputs/client/desktop/preload.cjs
++++ b/outputs/client/desktop/preload.cjs
+@@ -32,6 +32,7 @@ contextBridge.exposeInMainWorld('learnSomething', {
+     retry: (hash, page) => ipcRenderer.invoke('learn:pt-retry', { hash, page }),
+     retranslate: (hash, page, all) => ipcRenderer.invoke('learn:pt-retranslate', { hash, page, all }),
+     read: (hash, page) => ipcRenderer.invoke('learn:pt-read', { hash, page }),
++    paragraphs: (hash, page) => ipcRenderer.invoke('learn:pt-paragraphs', { hash, page }),
+     idle: hash => ipcRenderer.invoke('learn:pt-idle', { hash }),
+     onStatus(handler) {
+       const listener = (_event, status) => handler(status);
+diff --git a/outputs/client/e2e/app.ts b/outputs/client/e2e/app.ts
+index 3d9b487..90dd82d 100644
+--- a/outputs/client/e2e/app.ts
++++ b/outputs/client/e2e/app.ts
+@@ -85,7 +85,7 @@ export const pageInView = (page: Page) => page.evaluate(() => {
+   return seen.indexOf(Math.max(...seen));
+ });
+ 
+-export async function toggle(page: Page, side: '原文' | '譯文') {
++export async function toggle(page: Page, side: '原文' | '譯文' | '對照' | '點譯') {
+   await page.locator('[data-testid="page-translation-switch"] button', { hasText: side }).click();
+ }
+ 
+diff --git a/outputs/client/e2e/chat-font.spec.ts b/outputs/client/e2e/chat-font.spec.ts
+index e1f22dd..300908f 100644
+--- a/outputs/client/e2e/chat-font.spec.ts
++++ b/outputs/client/e2e/chat-font.spec.ts
+@@ -5,8 +5,8 @@ test('the chat text size is remembered after a restart', async () => {
+   const profile = newProfile();
+   const first = await launch(profile);
+   await openAppSettings(first.page);
+-  await first.page.getByRole('button', { name: '放大對話字體' }).click();
+-  await first.page.getByRole('button', { name: '放大對話字體' }).click();
++  await first.page.locator('.chat-font-setting').getByRole('button', { name: '放大對話字體' }).click();
++  await first.page.locator('.chat-font-setting').getByRole('button', { name: '放大對話字體' }).click();
+   await expect(first.page.locator('.chat-font-setting output')).toHaveText('125%');
+   await close(first);
+ 
+diff --git a/outputs/client/e2e/page-translation.spec.ts b/outputs/client/e2e/page-translation.spec.ts
+index f6d27fa..a89540c 100644
+--- a/outputs/client/e2e/page-translation.spec.ts
++++ b/outputs/client/e2e/page-translation.spec.ts
+@@ -32,6 +32,35 @@ test('the first batch finishes and its translated page is shown', async () => {
+     return ink;
+   });
+   await expect.poll(inked, { timeout: 30_000 }).toBeGreaterThan(500);
++  // The translation can be selected and copied: a text layer with CJK text covers the page.
++  await expect.poll(() => slot.locator('.document-text-layer').evaluate(layer => /[4e00-9fff]/.test(layer.textContent || '')), { timeout: 30_000 }).toBe(true);
++  await expect(page.locator('.page-translation-progress-row').first()).toHaveText(/譯文 \d+%/);
++  await toggle(page, '原文');
++});
++
++test('the bilingual view puts each translation under its original paragraph', async () => {
++  const { page } = reader;
++  await goToPage(page, 1);
++  await toggle(page, '對照');
++  const bilingual = page.locator('[data-testid="bilingual-page"][data-state="done"]').first();
++  // The original page is kept as strips, each followed by its translations.
++  await expect(bilingual.locator('.bilingual-translation').first()).toHaveText(/[一-鿿]/, { timeout: 30_000 });
++  expect(await bilingual.locator('canvas.bilingual-strip').count()).toBeGreaterThan(1);
++  await toggle(page, '原文');
++});
++
++test('the tap view shows the translation of a tapped paragraph below it', async () => {
++  const { page } = reader;
++  await goToPage(page, 1);
++  await toggle(page, '點譯');
++  const stage = page.locator('[data-testid="tap-translation"] .document-page-stage').first();
++  await expect(stage).toBeVisible({ timeout: 30_000 });
++  const box = (await stage.boundingBox())!;
++  // The fixture body text starts 110pt below the top of the page; 150pt is inside it on A4 and Letter.
++  await page.mouse.click(box.x + box.width * 0.3, box.y + box.height * (150 / 842));
++  await expect(page.locator('.tap-translation-popover')).toHaveText(/[一-鿿]/, { timeout: 15_000 });
++  await page.keyboard.press('Escape');
++  await expect(page.locator('.tap-translation-popover')).toHaveCount(0);
+   await toggle(page, '原文');
+ });
+ 
+diff --git a/outputs/client/src/App.tsx b/outputs/client/src/App.tsx
+index d245a63..4d0656e 100644
+--- a/outputs/client/src/App.tsx
++++ b/outputs/client/src/App.tsx
+@@ -3,7 +3,7 @@ import { useLocale } from './i18n/react';
+ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+ import { AssistantRuntimeProvider, ComposerPrimitive, ThreadPrimitive, useExternalStoreRuntime } from '@assistant-ui/react';
+ import type { ThreadMessageLike } from '@assistant-ui/react';
+-import { ArrowDown, ArrowUp, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Columns2, Download, FileUp, FileText, FolderOpen, Menu, MessageSquare, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, Paperclip, PenLine, Plus, RefreshCw, RotateCcw, Settings2, Square, Trash2, X } from 'lucide-react';
++import { AArrowDown, AArrowUp, ArrowDown, ArrowUp, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Columns2, Download, FileUp, FileText, FolderOpen, Menu, MessageSquare, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, Paperclip, PenLine, Plus, RefreshCw, RotateCcw, Settings2, Square, Trash2, X } from 'lucide-react';
+ import { isEbookKind } from './domain/types';
+ import type { Annotation, ChatMessage, ChatTextReference, Conversation, InputMessage, MessageVersion, ModelSettings, ProfileInput, Workspace } from './domain/types';
+ import { activeVersion, addAssistantVersion, buildMainContext, completeAnnotation, createAssistantMessage, createConversation, createUserMessage, deleteAnnotation, restoreAnnotation, deleteConversation, restoreConversation, prepareAnnotationRequest, updateAnnotationCopy, saveNoteAnnotation } from './domain/workspace';
+@@ -12,7 +12,7 @@ import { deleteProfile, getSettings, saveProfile, selectProfile, streamReply } f
+ import { AnnotatedAnswer } from './components/AnnotatedAnswer';
+ import { SettingsDialog } from './components/SettingsDialog';
+ import { AppSettingsDialog } from './components/AppSettingsDialog';
+-import { loadChatFontScale, saveChatFontScale } from './domain/chat-font';
++import { CHAT_FONT_SCALES, loadChatFontScale, saveChatFontScale, stepChatFontScale } from './domain/chat-font';
+ import { useWorkspace } from './hooks/useWorkspace';
+ import { useChatPosition } from './hooks/useChatPosition';
+ import { pruneChatPositions } from './adapters/chat-position';
+@@ -239,8 +239,15 @@ export default function App() {
+     if (active && openDocument) { const next: ReaderSession = { conversationId: active.id, documentId: openDocument.id, mode: 'closed' }; setLastReader(next); saveReaderSession(next); }
+     setOpenAnnotationId(null); setOpenDocumentId(null);
+   }
++  const viewMode: 'chat' | 'split' | 'reading' = readerFocused ? 'reading' : openDocument ? 'split' : 'chat';
++  function showChatOnly() {
++    if (fileOperation.current) return;
++    if (openDocument) closeReader();
++    setReaderFocused(false);
++  }
+   function expandReader(mode: 'focused' | 'split' = 'split') {
+     if (fileOperation.current) return;
++    document.dispatchEvent(new Event('learn:save-edits'));
+     if (openDocument) setReaderFocused(mode === 'focused');
+     else if (active && reopenDocument) openReaderReference({ conversationId: active.id, document: reopenDocument }, mode);
+     else setReaderFocused(true);
+@@ -600,14 +607,18 @@ export default function App() {
+     <main className="main-pane">
+       <header className="topbar">
+         <div className="topbar-heading"><button className="icon-button sidebar-toggle" aria-label={t(sidebarCollapsed ? '展开侧边栏' : '收起侧边栏')} title={t(sidebarCollapsed ? '展开侧边栏' : '收起侧边栏') + ' (Ctrl+B)'} aria-expanded={!sidebarCollapsed} onClick={() => setSidebarCollapsed(value => !value)}>{sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</button><button className="icon-button mobile-menu" aria-label={t("打开对话列表")} onClick={() => setSidebarOpen(true)}><Menu size={20} /></button><span>{openDocument && readerFocused ? openDocument.name : active.title}</span><span className="version-badge" title={t("构建 {0} · {1}", [__APP_BUILD__, new Date(__APP_BUILD_TIME__).toLocaleString(getLocale(), { hour12: false })])}>v{__APP_VERSION__} · {t('上游 {0}', [__APP_UPSTREAM_VERSION__])}</span></div>
+-        <div className="topbar-actions"><div className="topbar-document-tools" ref={setReaderToolsSlot} /><TranslationButton />{splitActive && <SplitLayoutMenu share={chatShare} orientation={splitLayout.orientation} resolved={splitOrientation} onPreset={commitSplit} onOrientation={orientation => setSplitLayout(layout => ({ ...layout, orientation }))} />}<div className="reader-mode-actions">{!openDocument && reopenDocument && <button type="button" className="reader-mode-button" aria-label={t('展开文档与聊天并排阅读')} title={t('展开文档：{0}', [reopenDocument.name])} disabled={fileBusy || turnBusy} onClick={() => expandReader('split')}><Columns2 size={17} /><span>{t('展开文档')}</span></button>}<button type="button" className="reader-mode-button" aria-label={t('返回阅读模式')} title={t('返回阅读模式')} disabled={fileBusy || turnBusy} onClick={() => expandReader('focused')}><BookOpen size={17} /><span>{t('阅读模式')}</span></button></div><button className="icon-button" aria-label={t("备份当前对话")} title={t("单独备份这个对话及其文件")} onClick={() => void downloadBackup(active.id)}><Download size={17} /></button><button className={'connection-button ' + (settings.mode === 'demo' ? 'demo-connection' : '')} onClick={() => setSettingsOpen(true)}><span className="status-dot" />{settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")}<Settings2 size={14} /></button></div>
++        <div className="topbar-actions"><div className="topbar-document-tools" ref={setReaderToolsSlot} />{!openDocument && <TranslationButton />}{splitActive && <SplitLayoutMenu share={chatShare} orientation={splitLayout.orientation} resolved={splitOrientation} onPreset={commitSplit} onOrientation={orientation => setSplitLayout(layout => ({ ...layout, orientation }))} />}<div className="reader-mode-actions" role="group" aria-label={t('版面')}>
++          <button type="button" className="reader-mode-button" aria-pressed={viewMode === 'chat'} title={t('只显示聊天')} disabled={fileBusy || turnBusy} onClick={showChatOnly}><MessageSquare size={16} /><span>{t('聊天')}</span></button>
++          <button type="button" className="reader-mode-button" aria-pressed={viewMode === 'split'} title={openDocument || !reopenDocument ? t('文档与聊天并排') : t('展开文档：{0}', [reopenDocument.name])} disabled={fileBusy || turnBusy || (!openDocument && !reopenDocument)} onClick={() => expandReader('split')}><Columns2 size={16} /><span>{t('并排')}</span></button>
++          <button type="button" className="reader-mode-button" aria-pressed={viewMode === 'reading'} title={t('只显示文档')} disabled={fileBusy || turnBusy} onClick={() => expandReader('focused')}><BookOpen size={16} /><span>{t('阅读')}</span></button>
++        </div><button className="icon-button" aria-label={t("备份当前对话")} title={t("单独备份这个对话及其文件")} onClick={() => void downloadBackup(active.id)}><Download size={17} /></button><button className={'connection-button ' + (settings.mode === 'demo' ? 'demo-connection' : '')} onClick={() => setSettingsOpen(true)}><span className="status-dot" />{settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")}<Settings2 size={14} /></button></div>
+       </header>
+       <div ref={setWorkspaceElement} className={'workspace-content ' + (openDocument ? 'with-reader' : '') + (splitActive ? ' split-active split-' + splitOrientation : '')} style={splitActive ? { '--chat-share': String(chatShare) } as CSSProperties : undefined}>
+       <div className="conversation-pane">
+-      <ChatView key={active.id} visible={!readerFocused} fileGroups={activeFileGroups} filesLoading={library.loading} conversation={active} isRunning={mainBusyId === active.id} globallyBusy={mainBusyId !== null || modelSwitchBusy || fileBusy || turnBusy} turnDeleteDisabled={workspace.conversations.some(conversation => conversation.annotations.some(isAnnotationGenerating))} textReference={chatTextReference} onClearTextReference={() => setChatTextReference(null)} modelSwitchDisabled={modelSwitchBusy || mainBusyId !== null || turnBusy || active.annotations.some(isAnnotationGenerating)} onChooseModel={id => { void chooseModel(id).catch(e => notify(errorText(e))); }} onManageModels={() => setSettingsOpen(true)} settings={settings} openAnnotationId={openAnnotationId} onOpen={setOpenAnnotationId} onSend={(q, ids) => sendMain(active.id, q, ids, chatTextReference || undefined)} onDeleteTurn={id => removeTurn(active.id, id)} onDeleteTurns={ids => removeTurn(active.id, ids)} annotationChatRequest={chatAnnotationRequest} onAnnotationReferenceHandled={() => setChatAnnotationRequest(null)} onReferenceToChat={referenceAnnotationToChat} onStop={() => mainRequest.current?.controller.abort()} onRegenerate={id => regenerate(active.id, id)} onVersion={(messageId, versionId) => setVersion(active.id, messageId, versionId)} onCreate={a => addAnnotation(active.id, a)} onUpdate={(id, patch) => editAnnotation(active.id, id, patch)} onAsk={id => askAnnotation(active.id, id)} onReask={(id, action) => reaskAnnotation(active.id, id, action)} onStopAnnotation={id => annotationRequests.current.get(id)?.abort()} onDelete={id => removeAnnotation(active.id, id)} onNotify={notify} onUpload={() => uploadInput.current?.click()} onOpenDocument={id => { const document = active.documents?.find(d => d.id === id); if (document) openReaderReference({ conversationId: active.id, document }, 'split'); }} fileBusy={fileBusy} />
++      <ChatView key={active.id} chatFontScale={chatFontScale} onChatFontScale={setChatFontScale} visible={!readerFocused} fileGroups={activeFileGroups} filesLoading={library.loading} conversation={active} isRunning={mainBusyId === active.id} globallyBusy={mainBusyId !== null || modelSwitchBusy || fileBusy || turnBusy} turnDeleteDisabled={workspace.conversations.some(conversation => conversation.annotations.some(isAnnotationGenerating))} textReference={chatTextReference} onClearTextReference={() => setChatTextReference(null)} modelSwitchDisabled={modelSwitchBusy || mainBusyId !== null || turnBusy || active.annotations.some(isAnnotationGenerating)} onChooseModel={id => { void chooseModel(id).catch(e => notify(errorText(e))); }} onManageModels={() => setSettingsOpen(true)} settings={settings} openAnnotationId={openAnnotationId} onOpen={setOpenAnnotationId} onSend={(q, ids) => sendMain(active.id, q, ids, chatTextReference || undefined)} onDeleteTurn={id => removeTurn(active.id, id)} onDeleteTurns={ids => removeTurn(active.id, ids)} annotationChatRequest={chatAnnotationRequest} onAnnotationReferenceHandled={() => setChatAnnotationRequest(null)} onReferenceToChat={referenceAnnotationToChat} onStop={() => mainRequest.current?.controller.abort()} onRegenerate={id => regenerate(active.id, id)} onVersion={(messageId, versionId) => setVersion(active.id, messageId, versionId)} onCreate={a => addAnnotation(active.id, a)} onUpdate={(id, patch) => editAnnotation(active.id, id, patch)} onAsk={id => askAnnotation(active.id, id)} onReask={(id, action) => reaskAnnotation(active.id, id, action)} onStopAnnotation={id => annotationRequests.current.get(id)?.abort()} onDelete={id => removeAnnotation(active.id, id)} onNotify={notify} onUpload={() => uploadInput.current?.click()} onOpenDocument={id => { const document = active.documents?.find(d => d.id === id); if (document) openReaderReference({ conversationId: active.id, document }, 'split'); }} fileBusy={fileBusy} />
+       </div>
+       {splitActive && <ResizeHandle className={'split-handle split-handle-' + splitOrientation} orientation={splitOrientation === 'row' ? 'vertical' : 'horizontal'} label={t('调整聊天与文件的大小')} valueNow={chatShare * 100} onMove={moveSplit} onEnd={() => commitSplit(dragShare.current)} onReset={() => commitSplit(DEFAULT_SPLIT_LAYOUT[splitOrientation])} onStep={delta => commitSplit(chatShare + (splitOrientation === 'row' ? (rtl() ? -delta : delta) : -delta) * 0.02)} />}
+-      {(openDocument || readerFocused) && <div className="document-pane">{openDocument ? <DocumentReader toolsSlot={readerToolsSlot} onReferenceToChat={referenceAnnotationToChat} figureSettings={settings} onFigureAsk={(id, image, profileId) => void askAnnotation(active.id, id, { image, profileId })} onFigureStrokes={(id, strokes) => { try { mutateConversation(active.id, c => updateFigureStrokes(c, id, strokes)); } catch (error) { notify(errorText(error)); } }} contextMode={contextMode} onContextMode={changeContextMode} onLocation={onReaderLocation} key={openDocument.id} modelLabel={settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")} onOpenModelSettings={() => setSettingsOpen(true)} onBackup={() => void downloadBackup(active.id)} focused={readerFocused} onOpenFile={chooseReaderFile} onToggleFocus={() => setReaderFocused(value => !value)} source={openDocument} conversationId={active.id} annotations={readerAnnotations} reservedColors={active.annotations.map(a => a.color)} openAnnotationId={openAnnotationId} onOpen={setOpenAnnotationId} onCreate={a => addAnnotation(active.id, a)} onUpdate={(id, patch) => editAnnotation(active.id, id, patch)} onAsk={id => askAnnotation(active.id, id)} onReask={(id, action) => reaskAnnotation(active.id, id, action)} onStop={id => annotationRequests.current.get(id)?.abort()} onDelete={id => removeAnnotation(active.id, id)} onNotify={notify} disabled={mainBusyId !== null || fileBusy || turnBusy} onClose={closeReader} /> : <ReaderHome menu={homeMenu} onDiscoverModels={() => { setSettingsIntent('discover'); setSettingsOpen(true); }} settings={settings} onChooseModel={id => { void chooseModel(id).catch(error => notify(errorText(error))); }} recent={library.recent} onSetRecentHidden={(selection, hide) => { if (!library.setRecentHidden(selection, hide)) notify(t('阅读列表整理仅在本次有效。')); }} conversations={workspace.conversations} busy={fileBusy || modelSwitchBusy || mainBusyId !== null || annotationRequests.current.size > 0} loading={library.loading} onOpenFile={chooseReaderFile} onOpenDocument={openLibraryDocument} onChat={() => setReaderFocused(false)} onSettings={() => setSettingsOpen(true)} />}</div>}
++      {(openDocument || readerFocused) && <div className="document-pane">{openDocument ? <DocumentReader toolsSlot={readerToolsSlot} onReferenceToChat={referenceAnnotationToChat} figureSettings={settings} onFigureAsk={(id, image, profileId) => void askAnnotation(active.id, id, { image, profileId })} onFigureStrokes={(id, strokes) => { try { mutateConversation(active.id, c => updateFigureStrokes(c, id, strokes)); } catch (error) { notify(errorText(error)); } }} contextMode={contextMode} onContextMode={changeContextMode} onLocation={onReaderLocation} key={openDocument.id} modelLabel={settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")} onOpenModelSettings={() => setSettingsOpen(true)} onBackup={() => void downloadBackup(active.id)} focused={readerFocused} onOpenFile={chooseReaderFile} source={openDocument} conversationId={active.id} annotations={readerAnnotations} reservedColors={active.annotations.map(a => a.color)} openAnnotationId={openAnnotationId} onOpen={setOpenAnnotationId} onCreate={a => addAnnotation(active.id, a)} onUpdate={(id, patch) => editAnnotation(active.id, id, patch)} onAsk={id => askAnnotation(active.id, id)} onReask={(id, action) => reaskAnnotation(active.id, id, action)} onStop={id => annotationRequests.current.get(id)?.abort()} onDelete={id => removeAnnotation(active.id, id)} onNotify={notify} disabled={mainBusyId !== null || fileBusy || turnBusy} onClose={closeReader} /> : <ReaderHome menu={homeMenu} onDiscoverModels={() => { setSettingsIntent('discover'); setSettingsOpen(true); }} settings={settings} onChooseModel={id => { void chooseModel(id).catch(error => notify(errorText(error))); }} recent={library.recent} onSetRecentHidden={(selection, hide) => { if (!library.setRecentHidden(selection, hide)) notify(t('阅读列表整理仅在本次有效。')); }} conversations={workspace.conversations} busy={fileBusy || modelSwitchBusy || mainBusyId !== null || annotationRequests.current.size > 0} loading={library.loading} onOpenFile={chooseReaderFile} onOpenDocument={openLibraryDocument} onChat={() => setReaderFocused(false)} onSettings={() => setSettingsOpen(true)} />}</div>}
+       </div>
+     </main>
+     <input ref={fileInput} className="visually-hidden" type="file" accept=".json,application/json" onChange={e => { const file = e.target.files?.[0]; if (file) void importBackup(file); }} aria-label={t("导入聊天备份")} />
+@@ -639,7 +650,7 @@ type ChatViewProps = {
+   onCreate: (annotation: Annotation) => void; onUpdate: (id: string, patch: Partial<Annotation>) => void; onAsk: (id: string) => void; onReask: (id: string, action: 'start' | 'cancel' | 'edit') => void; onStopAnnotation: (id: string) => void;
+   onDelete: (id: string) => void; onNotify: (message: string) => void;
+   modelSwitchDisabled: boolean; onChooseModel: (id: string | null) => void; onManageModels: () => void;
+-  onUpload: () => void; onOpenDocument: (id: string) => void; fileBusy: boolean;
++  onUpload: () => void; chatFontScale: number; onChatFontScale: (scale: number) => void; onOpenDocument: (id: string) => void; fileBusy: boolean;
+   fileGroups: LocalDocumentGroup[]; filesLoading: boolean;
+ };
+ export function ChatView(props: ChatViewProps) {
+@@ -660,6 +671,19 @@ export function ChatView(props: ChatViewProps) {
+     const viewport = chatPosition.viewportRef.current, content = chatPosition.contentRef.current;
+     if (props.visible && viewport && content) return bindCompleteChatCopy(viewport, content, () => copyMessages.current, () => t('你'));
+   }, [props.visible, chatPosition.contentRef, chatPosition.viewportRef]);
++  const fontScale = useRef({ value: props.chatFontScale, set: props.onChatFontScale }); fontScale.current = { value: props.chatFontScale, set: props.onChatFontScale };
++  useEffect(() => {
++    const viewport = chatPosition.viewportRef.current;
++    if (!props.visible || !viewport) return;
++    // Ctrl+wheel resizes chat text instead of zooming the whole window; React's wheel handler is passive and cannot prevent that.
++    const resize = (event: WheelEvent) => {
++      if (!event.ctrlKey || event.deltaY === 0) return;
++      event.preventDefault();
++      fontScale.current.set(stepChatFontScale(fontScale.current.value, event.deltaY < 0 ? 1 : -1));
++    };
++    viewport.addEventListener('wheel', resize, { passive: false });
++    return () => viewport.removeEventListener('wheel', resize);
++  }, [props.visible, chatPosition.viewportRef]);
+   const translation = useTranslation();
+   const heldPosition = useMemo(() => loadChatPosition(conversation.id), [conversation.id, props.visible]);
+   const initialIndex = heldPosition?.anchor ? conversation.messages.findIndex(message => message.id === heldPosition.anchor!.messageId) : heldPosition?.atBottom === false ? 0 : conversation.messages.length - 1;
+@@ -742,6 +766,7 @@ export function ChatView(props: ChatViewProps) {
+           <ComposerPrimitive.Input className="composer-input" placeholder={t(props.textReference ? '就这段文字，你想问什么？' : "想弄懂什么？从这里开始…")} aria-label={t("输入主对话问题")} autoFocus={false} disabled={globallyBusy} maxRows={7} addAttachmentOnPaste={false} unstable_focusOnScrollToBottom={false} unstable_focusOnRunStart={false} />
+           <div className="composer-toolbar">
+             <div className="composer-quick-actions"><button type="button" className="upload-document-button" aria-label={t("添加本地文件")} title={t("本地文件格式：PDF、EPUB、MOBI、AZW3、TXT、Markdown。")} disabled={globallyBusy} onClick={props.onUpload}><Paperclip size={15} /><span className="composer-action-label">{props.fileBusy ? t("读取中…") : t("本地文件")}</span></button>
++              <div className="chat-font-controls" role="group" aria-label={t('对话字体大小')}><button type="button" className="upload-document-button" aria-label={t('缩小对话字体')} title={t('缩小对话字体（Ctrl+滚轮）')} disabled={props.chatFontScale <= CHAT_FONT_SCALES[0]} onClick={() => props.onChatFontScale(stepChatFontScale(props.chatFontScale, -1))}><AArrowDown size={16} /></button><button type="button" className="upload-document-button" aria-label={t('放大对话字体')} title={t('放大对话字体（Ctrl+滚轮）')} disabled={props.chatFontScale >= CHAT_FONT_SCALES[CHAT_FONT_SCALES.length - 1]} onClick={() => props.onChatFontScale(stepChatFontScale(props.chatFontScale, 1))}><AArrowUp size={16} /></button></div>
+               <div className="chat-reference-tools"><button type="button" className="chat-reference-trigger" data-selected={selectedAnnotations.length > 0 || undefined} aria-label={t('引用批注')} title={selectedAnnotations.length ? `${t('引用批注')} · ${t('已选 {0} 条批注', [selectedAnnotations.length])}` : t('引用批注')} disabled={globallyBusy} onClick={() => setPickingAnnotations(true)}><MessageSquareQuote size={15} /><span className="composer-action-label">{t('引用批注')}</span>{selectedAnnotations.length > 0 && <span className="chat-reference-count" aria-hidden="true">{selectedAnnotations.length}</span>}</button>{selectedAnnotations.length > 0 && <><span className="visually-hidden" role="status">{t('已选 {0} 条批注', [selectedAnnotations.length])}</span><button type="button" className="chat-reference-clear" title={t('清除本次批注引用')} disabled={globallyBusy} aria-label={t('清除本次批注引用')} onClick={() => setSelectedAnnotations([])}><X size={13} /></button></>}</div>
+             </div>
+             <div className="composer-model-controls"><NativeSelect wrapperClassName="composer-model-select" aria-label={t("选择预载模型")} title={settings.mode === 'api' ? settings.model : t("选择已保存的模型配置")} value={settings.mode === 'demo' ? '__demo__' : settings.activeProfileId || '__current__'} disabled={props.modelSwitchDisabled} onChange={event => { if (event.target.value === '__manage__') props.onManageModels(); else props.onChooseModel(event.target.value === '__demo__' ? null : event.target.value); }}>
+diff --git a/outputs/client/src/adapters/desktop.ts b/outputs/client/src/adapters/desktop.ts
+index df6a33d..6b7968f 100644
+--- a/outputs/client/src/adapters/desktop.ts
++++ b/outputs/client/src/adapters/desktop.ts
+@@ -21,6 +21,7 @@ export interface DesktopBridge {
+     retry: (hash: string, page: number) => Promise<void>;
+     retranslate: (hash: string, page: number, all: boolean) => Promise<void>;
+     read: (hash: string, page: number) => Promise<{ bytes: Uint8Array; pageNumber: number } | null>;
++    paragraphs?: (hash: string, page: number) => Promise<import('../domain/page-translation').PageParagraphs | null>;
+     idle: (hash: string) => Promise<void>;
+     onStatus: (handler: (status: import('../domain/page-translation').PageTranslationStatus) => void) => () => void;
+   };
+diff --git a/outputs/client/src/components/BandedBilingualPage.tsx b/outputs/client/src/components/BandedBilingualPage.tsx
+new file mode 100644
+index 0000000..8704fe6
+--- /dev/null
++++ b/outputs/client/src/components/BandedBilingualPage.tsx
+@@ -0,0 +1,172 @@
++import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
++import type { PDFDocumentProxy } from 'pdfjs-dist';
++import { t } from '../i18n/locale';
++import { useLocale } from '../i18n/react';
++import { translatedRenderScale, type PageParagraphs, type PageState } from '../domain/page-translation';
++import { layoutBilingual, translationGroups, type Box, type Ink } from '../domain/bilingual-layout';
++import type { ReaderAppearance } from '../domain/reader';
++import { paintPdfFrame } from '../adapters/pdf-frame';
++import { readerPaper, SLOT_NOTES } from './TranslatedPage';
++
++type ReadParagraphs = (hash: string, page: number) => Promise<PageParagraphs | null>;
++
++/** A rendered original page: `display` in reader colours, `ink` marks non-paper pixels per CSS pixel. */
++interface Raster { display: HTMLCanvasElement; density: number; width: number; height: number; ink: Uint8Array }
++
++// Recently rendered pages, so scrolling back does not render them again.
++const rasters = new WeakMap<PDFDocumentProxy, Map<string, Promise<Raster>>>();
++const RASTER_CACHE = 6;
++// Paragraphs already read; a page leaves the cache when it is no longer done (re-translated).
++const paragraphCache = new Map<string, { data: PageParagraphs | null }>();
++
++/** Below this on every channel a pixel is ink; light shading still counts, white paper does not. */
++const PAPER = 236;
++
++function renderRaster(pdf: PDFDocumentProxy, pageNumber: number, width: number, maxPixels: number, appearance: ReaderAppearance | undefined, compareOriginal: boolean): Promise<Raster> {
++  const key = [pageNumber, width, maxPixels, appearance?.preset, appearance?.paper, appearance?.ink, appearance?.preserveColors, compareOriginal].join('|');
++  let pages = rasters.get(pdf);
++  if (!pages) rasters.set(pdf, pages = new Map());
++  const hit = pages.get(key);
++  if (hit) { pages.delete(key); pages.set(key, hit); return hit; }
++  const job = (async () => {
++    const page = await pdf.getPage(pageNumber);
++    const scale = translatedRenderScale(page.getViewport({ scale: 1 }), width, window.devicePixelRatio || 1, maxPixels);
++    const viewport = page.getViewport({ scale: scale.pixels });
++    const scratch = document.createElement('canvas');
++    scratch.width = Math.floor(viewport.width); scratch.height = Math.floor(viewport.height);
++    const context = scratch.getContext('2d', { willReadFrequently: true })!;
++    await page.render({ canvas: scratch, canvasContext: context, viewport, background: '#ffffff' }).promise;
++    const raw = context.getImageData(0, 0, scratch.width, scratch.height);
++    const density = scale.pixels / scale.css;
++    const cssWidth = Math.floor(scratch.width / density), cssHeight = Math.floor(scratch.height / density);
++    const ink = new Uint8Array(cssWidth * cssHeight);
++    for (let y = 0; y < raw.height; y++) {
++      const row = Math.min(cssHeight - 1, Math.floor(y / density)) * cssWidth;
++      for (let x = 0; x < raw.width; x++) {
++        const i = (y * raw.width + x) * 4;
++        if (raw.data[i] < PAPER || raw.data[i + 1] < PAPER || raw.data[i + 2] < PAPER) ink[row + Math.min(cssWidth - 1, Math.floor(x / density))] = 1;
++      }
++    }
++    const display = document.createElement('canvas');
++    if (appearance) paintPdfFrame(display, raw, appearance, compareOriginal);
++    else { display.width = raw.width; display.height = raw.height; display.getContext('2d')!.putImageData(raw, 0, 0); }
++    scratch.width = scratch.height = 1;
++    return { display, density, width: cssWidth, height: cssHeight, ink };
++  })();
++  pages.set(key, job);
++  void job.catch(() => pages!.delete(key));
++  while (pages.size > RASTER_CACHE) pages.delete(pages.keys().next().value!);
++  return job;
++}
++
++function inkTests(raster: Raster): Ink {
++  const { ink, width, height } = raster;
++  return {
++    row: (y, x0, x1) => { if (y < 0 || y >= height) return false; for (let x = Math.max(0, x0); x < Math.min(width, x1); x++) if (ink[y * width + x]) return true; return false; },
++    column: (x, y0, y1) => { if (x < 0 || x >= width) return false; for (let y = Math.max(0, y0); y < Math.min(height, y1); y++) if (ink[y * width + x]) return true; return false; },
++  };
++}
++
++/** One strip of the original page, copied from the rendered page. */
++function Strip({ raster, left, top, right, bottom }: { raster: Raster; left: number; top: number; right: number; bottom: number }) {
++  const ref = useRef<HTMLCanvasElement>(null);
++  useLayoutEffect(() => {
++    const canvas = ref.current; if (!canvas) return;
++    const d = raster.density, w = Math.max(1, Math.round((right - left) * d)), h = Math.max(1, Math.round((bottom - top) * d));
++    canvas.width = w; canvas.height = h;
++    canvas.getContext('2d')!.drawImage(raster.display, Math.round(left * d), Math.round(top * d), w, h, 0, 0, w, h);
++  }, [raster, left, top, right, bottom]);
++  return <canvas ref={ref} className="bilingual-strip" aria-hidden="true" style={{ width: right - left, height: bottom - top }} />;
++}
++
++interface Props {
++  pdf: PDFDocumentProxy; pageNumber: number;
++  hash: string; page: number; state: PageState; width: number;
++  paragraphs?: { done: number; total: number } | null;
++  readParagraphs: ReadParagraphs;
++  appearance?: ReaderAppearance; compareOriginal?: boolean; maxPixels?: number;
++  /** The page's height once laid out, which is taller than the original page. */
++  onHeight?: (height: number) => void;
++}
++
++/**
++ * The original page cut into strips at blank rows, each followed by the translations of its
++ * paragraphs, so the original keeps its fonts, figures, formulas and columns. Until the page is
++ * translated it shows the original page whole; the status update that marks it done fills it in.
++ */
++export function BandedBilingualPage({ pdf, pageNumber, hash, page, state, width, paragraphs, readParagraphs, appearance, compareOriginal = false, maxPixels = 16_000_000, onHeight }: Props) {
++  useLocale();
++  const done = state === 'done', key = hash + ':' + page;
++  const [loaded, setLoaded] = useState(() => (done && paragraphCache.get(key)) || null);
++  useEffect(() => {
++    if (!done) { paragraphCache.delete(key); setLoaded(null); return; }
++    const hit = paragraphCache.get(key);
++    if (hit) { setLoaded(hit); return; }
++    let cancelled = false;
++    void readParagraphs(hash, page).then(data => { const value = { data }; paragraphCache.set(key, value); if (!cancelled) setLoaded(value); }).catch(() => { if (!cancelled) setLoaded({ data: null }); });
++    return () => { cancelled = true; };
++  }, [key, hash, page, done, readParagraphs]);
++
++  const [raster, setRaster] = useState<Raster | null>(null), [failed, setFailed] = useState(false);
++  useEffect(() => {
++    let cancelled = false; setFailed(false);
++    renderRaster(pdf, pageNumber, width, maxPixels, appearance, compareOriginal).then(value => { if (!cancelled) setRaster(value); }, () => { if (!cancelled) setFailed(true); });
++    return () => { cancelled = true; };
++  }, [pdf, pageNumber, width, maxPixels, appearance?.preset, appearance?.paper, appearance?.ink, appearance?.preserveColors, compareOriginal]);
++
++  const data = loaded?.data ?? null;
++  const layout = useMemo(() => {
++    if (!raster) return null;
++    const boxes: Box[] = data ? data.paragraphs.map(p => {
++      const [x0, y0, x1, y1] = p.box, sx = raster.width / data.width, sy = raster.height / data.height;
++      return { left: x0 * sx, top: (data.height - y1) * sy, right: x1 * sx, bottom: (data.height - y0) * sy };
++    }) : [];
++    return { boxes, sections: layoutBilingual(boxes, raster.width, raster.height, inkTests(raster)) };
++  }, [raster, data]);
++
++  const rootRef = useRef<HTMLDivElement>(null), lastHeight = useRef(0);
++  const heightRef = useRef(onHeight); heightRef.current = onHeight;
++  useEffect(() => {
++    const root = rootRef.current; if (!root) return;
++    const observer = new ResizeObserver(() => {
++      const height = root.offsetHeight, delta = height - lastHeight.current;
++      // The viewport does not anchor scrolling, so a page above the reading position that grows
++      // would push the text being read down; move the scroll position by the same amount.
++      const viewport = root.closest<HTMLElement>('.document-reader-viewport');
++      if (viewport && lastHeight.current && delta && root.getBoundingClientRect().bottom <= viewport.getBoundingClientRect().top + 1) viewport.scrollTop += delta;
++      lastHeight.current = height;
++      if (height) heightRef.current?.(height);
++    });
++    observer.observe(root);
++    return () => observer.disconnect();
++  }, []);
++
++  const colors = appearance ? readerPaper(appearance, compareOriginal) : { paper: '#ffffff', ink: '#000000' };
++  const scale = raster ? raster.width / (data?.width || 612) : 1;
++  const note = !done ? t(SLOT_NOTES[state]) : loaded && !data ? t('这一页的译文是旧版，没有段落资料。在阅读设置按“重新翻译：这一页”后即可对照。') : '';
++  const style = { width, background: colors.paper, color: colors.ink, '--bilingual-font': `${Math.max(12, 10 * scale)}px` } as CSSProperties;
++  return <div ref={rootRef} className="bilingual-page" data-testid="bilingual-page" data-state={state} style={style}>
++    {note && <p className="bilingual-pending" role="status"><span>{done ? note : `${t('尚未翻译')} · ${note}`}</span>
++      {state === 'running' && paragraphs && paragraphs.total > 0 && <><progress max={paragraphs.total} value={paragraphs.done} aria-label={t('这一页翻译进度')} /><span>{t('{0}/{1} 段', [paragraphs.done, paragraphs.total])}</span></>}</p>}
++    {failed && <p className="bilingual-note" role="alert">{t('这一页翻译失败')}</p>}
++    {!raster && !failed && <div className="bilingual-placeholder" />}
++    {raster && layout && layout.sections.map((section, s) => <div className="bilingual-section" key={s}>
++      {section.columns.map((column, c) => <div className="bilingual-column" key={c} style={{ width: column.right - column.left }}>
++        {column.bands.map((band, b) => <div key={b}>
++          <Strip raster={raster} left={column.left} top={band.top} right={column.right} bottom={band.bottom} />
++          {data && band.paragraphs.length > 0 && <BandTranslations boxes={layout.boxes} paragraphs={band.paragraphs} left={column.left} right={column.right} texts={data.paragraphs} />}
++        </div>)}
++      </div>)}
++    </div>)}
++  </div>;
++}
++
++function BandTranslations({ boxes, paragraphs, left, right, texts }: { boxes: Box[]; paragraphs: number[]; left: number; right: number; texts: PageParagraphs['paragraphs'] }) {
++  const groups = translationGroups(boxes, paragraphs, left, right);
++  const template = `${Math.max(0, groups[0].left - left)}px ` + groups.map(g => `${Math.max(40, g.right - g.left)}px`).join(' ');
++  return <div className="bilingual-translations" style={{ gridTemplateColumns: template }}>
++    {groups.map((group, g) => <div key={g} className="bilingual-group" style={{ gridColumn: g + 2 }} data-narrow={group.right - group.left < (right - left) * .3 || undefined}>
++      {group.paragraphs.map(index => <p key={index} className="bilingual-translation" lang="zh-Hant">{texts[index].dst}</p>)}
++    </div>)}
++  </div>;
++}
+diff --git a/outputs/client/src/components/BilingualPage.tsx b/outputs/client/src/components/BilingualPage.tsx
+new file mode 100644
+index 0000000..d3626f9
+--- /dev/null
++++ b/outputs/client/src/components/BilingualPage.tsx
+@@ -0,0 +1,73 @@
++import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
++import { t } from '../i18n/locale';
++import { useLocale } from '../i18n/react';
++import { paragraphAt, type PageParagraphs, type PageState } from '../domain/page-translation';
++
++type ReadParagraphs = (hash: string, page: number) => Promise<PageParagraphs | null>;
++type Loaded = { data: PageParagraphs | null } | null;
++
++// Paragraphs already read, so a page scrolled back into view shows at once instead of waiting
++// for another read. A page leaves the cache when it is no longer done (re-translated).
++const cache = new Map<string, { data: PageParagraphs | null }>();
++
++/** The page's paragraphs once it is translated; `{ data: null }` when the batch has none. */
++function useParagraphs(hash: string, page: number, done: boolean, read: ReadParagraphs): Loaded {
++  const key = hash + ':' + page;
++  const [loaded, setLoaded] = useState<Loaded>(() => (done && cache.get(key)) || null);
++  useEffect(() => {
++    if (!done) { cache.delete(key); setLoaded(null); return; }
++    const hit = cache.get(key);
++    if (hit) { setLoaded(hit); return; }
++    setLoaded(null);
++    let cancelled = false;
++    void read(hash, page).then(data => { const value = { data }; cache.set(key, value); if (!cancelled) setLoaded(value); }).catch(() => { if (!cancelled) setLoaded({ data: null }); });
++    return () => { cancelled = true; };
++  }, [key, hash, page, done, read]);
++  return loaded;
++}
++
++const NO_PARAGRAPHS = '这一页的译文是旧版，没有段落资料。在阅读设置按“重新翻译：这一页”后即可对照。';
++
++/**
++ * The original page; a click on a paragraph (not a text selection) shows its translation just
++ * below it. Selection, annotations and links on the page keep working.
++ */
++export function TapTranslation({ hash, page, state, readParagraphs, children }: { hash: string; page: number; state: PageState; readParagraphs: ReadParagraphs; children: ReactNode }) {
++  useLocale();
++  const loaded = useParagraphs(hash, page, state === 'done', readParagraphs);
++  const wrapRef = useRef<HTMLDivElement>(null), popRef = useRef<HTMLDivElement>(null);
++  const [open, setOpen] = useState<{ index: number; left: number; top: number; width: number; mark: { left: number; top: number; width: number; height: number } } | null>(null);
++  useEffect(() => { setOpen(null); }, [hash, page, loaded]);
++  useEffect(() => {
++    if (!open) return;
++    const close = (event: KeyboardEvent) => { if (event.key === 'Escape') setOpen(null); };
++    document.addEventListener('keydown', close);
++    return () => document.removeEventListener('keydown', close);
++  }, [open]);
++  const data = loaded?.data;
++  const onClick = (event: MouseEvent) => {
++    // defaultPrevented is not usable here: the page's annotation layer marks every click as handled.
++    if (event.button !== 0 || popRef.current?.contains(event.target as Node)) return;
++    if ((event.target as Element).closest('a, button, input, textarea, [role="dialog"]')) return;
++    if (!window.getSelection()?.isCollapsed) return;
++    const wrap = wrapRef.current, stage = wrap?.querySelector<HTMLElement>('.document-page-stage') || wrap;
++    if (!wrap || !stage || !data || stage.dataset.linkHover === 'true') return;
++    const rect = stage.getBoundingClientRect(), base = wrap.getBoundingClientRect();
++    if (!rect.width || !rect.height) return;
++    const index = paragraphAt(data, (event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height);
++    if (index < 0 || index === open?.index) { setOpen(null); return; }
++    const [x0, y0, x1, y1] = data.paragraphs[index].box;
++    const sx = rect.width / data.width, sy = rect.height / data.height;
++    const left = rect.left - base.left + x0 * sx, top = rect.top - base.top + (data.height - y1) * sy;
++    const width = Math.max(260, (x1 - x0) * sx), height = (y1 - y0) * sy;
++    setOpen({ index, left: Math.min(left, Math.max(0, base.width - width)), top: top + height + 6, width, mark: { left, top, width: (x1 - x0) * sx, height } });
++  };
++  return <div ref={wrapRef} className="tap-translation" data-testid="tap-translation" onClick={onClick}>
++    {children}
++    {state === 'done' && loaded && !data && <p className="tap-translation-note" role="status">{t(NO_PARAGRAPHS)}</p>}
++    {open && data && <>
++      <div className="tap-translation-mark" aria-hidden="true" style={open.mark} />
++      <div ref={popRef} className="tap-translation-popover" role="note" aria-label={t('段落译文')} lang="zh-Hant" style={{ left: open.left, top: open.top, width: open.width }}>{data.paragraphs[open.index].dst}</div>
++    </>}
++  </div>;
++}
+diff --git a/outputs/client/src/components/DocumentReader.tsx b/outputs/client/src/components/DocumentReader.tsx
+index f9b3cb2..5bf9338 100644
+--- a/outputs/client/src/components/DocumentReader.tsx
++++ b/outputs/client/src/components/DocumentReader.tsx
+@@ -18,8 +18,10 @@ import { markReaderSearch } from '../adapters/reader-search';
+ import { readerAnnotationRange } from '../adapters/reader-location';
+ import { getDocumentBytes } from '../adapters/storage';
+ import { desktop } from '../adapters/desktop';
+-import { documentHash, loadBackgroundTranslation, pageStatus, saveBackgroundTranslation, shouldAutoTranslate, translationProgress, type PageTranslationStatus } from '../domain/page-translation';
+-import { TranslatedSlotPage } from './TranslatedPage';
++import { documentHash, loadBackgroundTranslation, pageStatus, saveBackgroundTranslation, shouldAutoTranslate, translationProgress, type PageTranslationStatus, type TranslationView } from '../domain/page-translation';
++import { TranslatedSlotPage, readerPaper } from './TranslatedPage';
++import { TapTranslation } from './BilingualPage';
++import { BandedBilingualPage } from './BandedBilingualPage';
+ import { loadReaderAppearance, loadReaderPosition, saveReaderAppearance, saveReaderPosition } from '../adapters/reader';
+ import { colorLuminance, readerTheme } from '../domain/reader';
+ import { usesRelevantContext, type DocumentContextMode } from '../domain/document-context';
+@@ -42,7 +44,7 @@ export interface DocumentReaderProps extends Omit<AnnotatedAnswerProps, 'message
+   figureSettings?: ModelSettings;
+   onFigureAsk?: (id: string, image: PreparedFigureImage, profileId?: string | null) => void;
+   onFigureStrokes?: (id: string, strokes: FigureStroke[]) => void;
+-  source: DocumentAttachment; onClose: () => void; focused: boolean; onToggleFocus: () => void;
++  source: DocumentAttachment; onClose: () => void; focused: boolean;
+   modelLabel?: string; onOpenModelSettings?: () => void; onBackup?: () => void; onOpenFile?: () => void;
+   contextMode: DocumentContextMode; onContextMode: (value: DocumentContextMode) => void;
+   onLocation: (location: { documentId: string; pageNumber: number }) => void;
+@@ -51,12 +53,12 @@ export interface DocumentReaderProps extends Omit<AnnotatedAnswerProps, 'message
+ }
+ const sameSet = (a: Set<number>, b: Set<number>) => a.size === b.size && [...a].every(value => b.has(value));
+ type PageGeometry = Record<number, { width: number; height: number }>;
+-const ReaderPageSlot = memo(function ReaderPageSlot({ index, number, width, height, empty, register, children }: { index: number; number: number; width: number; height: number; empty: boolean; register: (index: number, element: HTMLDivElement | null) => void; children?: ReactNode }) {
++const ReaderPageSlot = memo(function ReaderPageSlot({ index, number, width, height, empty, grow = false, register, children }: { index: number; number: number; width: number; height: number; empty: boolean; grow?: boolean; register: (index: number, element: HTMLDivElement | null) => void; children?: ReactNode }) {
+   useLocale();
+-  return <div ref={element => register(index, element)} data-reader-page={index} className="reader-page-slot" style={{ width }}><p className="reader-page-label">{t('第 {0} 页', [number])}{empty ? t(' · 无可提取文字，暂不支持 OCR') : ''}</p><div className="reader-page-body" style={{ width, height }}>{children || <div className="reader-page-placeholder" aria-label={t('第 {0} 页，滚动到此处时显示', [number])} />}</div></div>;
++  return <div ref={element => register(index, element)} data-reader-page={index} className="reader-page-slot" style={{ width }}><p className="reader-page-label">{t('第 {0} 页', [number])}{empty ? t(' · 无可提取文字，暂不支持 OCR') : ''}</p><div className="reader-page-body" style={children && grow ? { width, minHeight: height } : { width, height }}>{children || <div className="reader-page-placeholder" aria-label={t('第 {0} 页，滚动到此处时显示', [number])} />}</div></div>;
+ });
+ 
+-function PdfDocumentReader({ toolsSlot, source, onClose, focused, onToggleFocus, modelLabel, onOpenModelSettings, onBackup, onOpenFile, contextMode, onContextMode, onLocation, figureSettings, onFigureAsk, onFigureStrokes, ...annotationProps }: DocumentReaderProps) {
++function PdfDocumentReader({ toolsSlot, source, onClose, focused, modelLabel, onOpenModelSettings, onBackup, onOpenFile, contextMode, onContextMode, onLocation, figureSettings, onFigureAsk, onFigureStrokes, ...annotationProps }: DocumentReaderProps) {
+   useLocale();
+   const translation = useTranslation();
+   // Keep only the active translation's source page mounted so scrolling cannot
+@@ -69,7 +71,11 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, onToggleFocus,
+   const [compareOriginal, setCompareOriginal] = useState(false);
+   const pageTranslation = desktop()?.pageTranslation;
+   const [ptHash, setPtHash] = useState<string | null>(null), [ptStatus, setPtStatus] = useState<PageTranslationStatus | null>(null);
+-  const [translated, setTranslated] = useState(false), [background, setBackground] = useState(loadBackgroundTranslation);
++  const [ptView, setPtView] = useState<TranslationView>('original'), [background, setBackground] = useState(loadBackgroundTranslation);
++  const translated = ptView !== 'original', onOriginalPage = ptView === 'original' || ptView === 'tap';
++  // Bilingual pages are taller than the original; their last height keeps a page that scrolls out of view from collapsing.
++  const bilingualHeights = useRef(new Map<number, { width: number; height: number }>());
++  const readParagraphs = useCallback((hash: string, page: number) => pageTranslation?.paragraphs ? pageTranslation.paragraphs(hash, page) : Promise.resolve(null), [pageTranslation]);
+   const readTranslated = useCallback((hash: string, page: number) => pageTranslation ? pageTranslation.read(hash, page) : Promise.resolve(null), [pageTranslation]);
+   const [appearanceSaved, setAppearanceSaved] = useState(true), [positionSaved, setPositionSaved] = useState(true);
+   const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null), [loading, setLoading] = useState(source.kind === 'pdf');
+@@ -91,7 +97,7 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, onToggleFocus,
+   const rootRef = useRef<HTMLElement>(null), viewportRef = useRef<HTMLDivElement>(null), textRef = useRef<HTMLElement>(null);
+   const toggleFigure = useCallback(() => { setFigureSelecting(value => !value); annotationProps.onOpen(null); }, [annotationProps.onOpen]);
+   useEffect(() => {
+-    if (!pdf || view !== 'original' || !onFigureAsk || annotationProps.disabled || translated) return;
++    if (!pdf || view !== 'original' || !onFigureAsk || annotationProps.disabled || !onOriginalPage) return;
+     const keydown = (event: KeyboardEvent) => {
+       if (event.defaultPrevented || event.repeat || event.isComposing || event.code !== 'KeyA' || !event.ctrlKey || !event.altKey || event.shiftKey || event.metaKey || event.getModifierState('AltGraph')) return;
+       if (document.querySelector('dialog[open], .reader-settings') || !rootRef.current?.getClientRects().length) return;
+@@ -100,9 +106,9 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, onToggleFocus,
+     };
+     document.addEventListener('keydown', keydown);
+     return () => document.removeEventListener('keydown', keydown);
+-  }, [pdf, view, onFigureAsk, annotationProps.disabled, toggleFigure, translated]);
+-  // Figures are selected on the original page; the translated view is read-only.
+-  useEffect(() => { if (translated) setFigureSelecting(false); }, [translated]);
++  }, [pdf, view, onFigureAsk, annotationProps.disabled, toggleFigure, onOriginalPage]);
++  // Figures are selected on the original page, which the tap view also shows; the other translated views are read-only.
++  useEffect(() => { if (!onOriginalPage) setFigureSelecting(false); }, [onOriginalPage]);
+   const detachedPopup = useRef<HTMLDivElement>(null);
+   const pageInputRef = useRef<HTMLInputElement>(null), slots = useRef(new Map<number, HTMLDivElement>());
+   const registerSlot = useCallback((index: number, element: HTMLDivElement | null) => { if (element) slots.current.set(index, element); else slots.current.delete(index); }, []);
+@@ -177,7 +183,7 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, onToggleFocus,
+     } else return;
+     pendingPosition.current = null; restoring.current = false; scroll();
+   };
+-  useLayoutEffect(restore, [zoom, availableWidth, geometry, layout, view, pdf, navigationRevision, translated]);
++  useLayoutEffect(restore, [zoom, availableWidth, geometry, layout, view, pdf, navigationRevision, ptView]);
+   const locateSearch = (marker: HTMLElement | null, request: number) => {
+     if (pendingSearch.current !== request) return;
+     restore(); pendingSearch.current = null;
+@@ -280,9 +286,9 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, onToggleFocus,
+   };
+   // Translated pages use the same page slots as the original, so switching
+   // 原文｜譯文 keeps the scroll position; only the slot contents change.
+-  const toggleTranslated = () => {
++  const changeView = (value: TranslationView) => {
+     position.current = { ...readPosition() };
+-    setTranslated(value => !value);
++    setPtView(value);
+   };
+   const switchView = (value: 'original' | 'text') => {
+     if (value === view) return;
+@@ -297,7 +303,8 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, onToggleFocus,
+     return () => clearTimeout(timer);
+   }, [appearance]);
+   useEffect(() => {
+-    const save = () => { setAppearanceSaved(saveReaderAppearance(appearanceRef.current)); };
++    // The app also sends this before changing the layout, so the reading position is taken from the old layout.
++    const save = () => { flushRef.current(); setAppearanceSaved(saveReaderAppearance(appearanceRef.current)); };
+     document.addEventListener('learn:save-edits', save); window.addEventListener('pagehide', save);
+     return () => { saveReaderAppearance(appearanceRef.current); document.removeEventListener('learn:save-edits', save); window.removeEventListener('pagehide', save); };
+   }, []);
+@@ -322,7 +329,7 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, onToggleFocus,
+     if (source.kind !== 'pdf') { setLoading(false); return; }
+     let cancelled = false, opened: PDFDocumentProxy | undefined;
+     const controller = new AbortController();
+-    setPtHash(null); setPtStatus(null); setTranslated(false);
++    setPtHash(null); setPtStatus(null); setPtView('original');
+     const load = async () => {
+       const bytes = await getDocumentBytes(source.id); if (cancelled) return;
+       if (!bytes) throw new Error('Missing document'); opened = await loadPdfDocument(bytes, controller.signal);
+@@ -407,10 +414,18 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, onToggleFocus,
+     catch (error) { annotationProps.onNotify(error instanceof Error ? error.message : '无法创建图片批注。'); }
+   };
+   const renderPage = (index: number) => <PdfAnnotatedPage {...annotationProps} figureSelecting={figureSelecting} onSelectFigure={onFigureAsk ? rect => selectFigure(index, rect) : undefined} readerStyle={palette} annotations={annotationsByPage.get(index) || []} messageId={source.pages[index].messageId} version={version(index)} pdf={pdf!} pageNumber={source.pages[index].pageNumber} availableWidth={availableWidth} zoom={zoom} appearance={appearance} compareOriginal={compareOriginal} onPageReady={() => ready(index)} queue={queue} scrollViewport={viewportRef} retainRaster={!continuous || nearPages.has(index) || forcedPage === index} maxPixels={pdfBasePixelLimit(nearPages.size + Number(forcedPage !== null && !nearPages.has(forcedPage)), continuous)} search={search?.pageIndex === index ? search : null} onSearchLocated={locateSearch} onPdfLink={link => void followPdfLink(link)} />;
+-  const showTranslated = Boolean(translated && ptHash && pageTranslation);
+-  const renderSlot = (index: number, size: { width: number; height?: number }) => showTranslated
+-    ? <TranslatedSlotPage hash={ptHash!} page={index} state={pageStatus(ptStatus, index)} paragraphs={ptProgress.batch?.page === index ? ptProgress.batch.paragraphs : null} width={size.width} height={size.height} read={readTranslated} appearance={appearance} compareOriginal={compareOriginal} maxPixels={pdfBasePixelLimit(nearPages.size + Number(forcedPage !== null && !nearPages.has(forcedPage)), continuous)} />
+-    : renderPage(index);
++  const bilingualHeight = (index: number, size: { width: number; height: number }) => {
++    const known = ptView === 'bilingual' && ptHash ? bilingualHeights.current.get(index) : undefined;
++    return known && known.width === size.width ? known.height : size.height;
++  };
++  const showTranslated = Boolean(ptHash && pageTranslation && (ptView === 'translated' || ptView === 'bilingual'));
++  const renderSlot = (index: number, size: { width: number; height?: number }) => {
++    if (!ptHash || !pageTranslation || ptView === 'original') return renderPage(index);
++    const state = pageStatus(ptStatus, index), progressOfPage = ptProgress.batch?.page === index ? ptProgress.batch.paragraphs : null;
++    if (ptView === 'tap') return <TapTranslation hash={ptHash} page={index} state={state} readParagraphs={readParagraphs}>{renderPage(index)}</TapTranslation>;
++    if (ptView === 'bilingual') return <BandedBilingualPage pdf={pdf!} pageNumber={source.pages[index].pageNumber} hash={ptHash} page={index} state={state} paragraphs={progressOfPage} width={size.width} readParagraphs={readParagraphs} appearance={appearance} compareOriginal={compareOriginal} maxPixels={pdfBasePixelLimit(nearPages.size + Number(forcedPage !== null && !nearPages.has(forcedPage)), continuous)} onHeight={height => bilingualHeights.current.set(index, { width: size.width, height })} />;
++    return <TranslatedSlotPage hash={ptHash!} page={index} state={pageStatus(ptStatus, index)} paragraphs={ptProgress.batch?.page === index ? ptProgress.batch.paragraphs : null} width={size.width} height={size.height} read={readTranslated} appearance={appearance} compareOriginal={compareOriginal} maxPixels={pdfBasePixelLimit(nearPages.size + Number(forcedPage !== null && !nearPages.has(forcedPage)), continuous)} />;
++  };
+   const commitPage = () => {
+     if (!/^\d+$/u.test(pageInput)) { setPageInput(String(position.current.pageIndex + 1)); return; }
+     const index = Math.max(0, Math.min(source.pages.length - 1, Number(pageInput) - 1));
+@@ -421,7 +436,7 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, onToggleFocus,
+   const palette = readerTheme(paper, ink) as CSSProperties;
+   const detached = !continuous && openedPage >= 0 && openedPage !== pageIndex ? annotationProps.annotations.find(annotation => annotation.id === annotationProps.openAnnotationId && annotation.deletedAt === undefined && !annotation.figure) : undefined;
+   return <section ref={rootRef} className="document-reader" role="region" aria-label={t("文档阅读：{0}", [source.name])} data-testid="document-reader" data-reader-focused={focused} data-reader-figure={!!openedFigure && figureDocked} data-figure-layout={figureStacked ? 'stacked' : 'side'} data-reader-dark={colorLuminance(paper) < .25 ? 'true' : 'false'} data-reader-narrow={narrow} data-reader-layout={continuous ? 'continuous' : 'paged'} style={palette}>
+-    <ReaderToolbar toolsSlot={toolsSlot} figureSelecting={figureSelecting} onToggleFigure={pdf && onFigureAsk && !translated ? toggleFigure : undefined} onReturnFromLink={linkHistory.length ? returnFromLink : undefined} contextMode={contextMode} onContextMode={onContextMode} relevantContext={usesRelevantContext(source, contextMode)} onOpenFile={onOpenFile} name={source.name} kind={source.kind} pageCount={source.pages.length} pageIndex={pageIndex} pageInput={pageInput} pageInputRef={pageInputRef} onPageInput={setPageInput} onCommitPage={commitPage} onPage={selectPage} zoom={zoom} onZoom={changeZoom} view={view} onView={switchView} translation={pageTranslation && ptHash ? { active: translated, status: pageStatus(ptStatus, pageIndex), background, progress: ptProgress, onToggle: toggleTranslated, onRetry: () => { void pageTranslation.retry(ptHash, pageIndex).catch(() => {}); }, onRetranslate: all => { void pageTranslation.retranslate(ptHash, pageIndex, all).catch(() => {}); }, onBackground: value => { setBackground(value); saveBackgroundTranslation(value); } } : undefined} layout={layout} onLayout={switchLayout} appearance={appearance} onAppearance={value => { setCompareOriginal(false); setAppearance(value); }} saved={appearanceSaved && positionSaved} compareOriginal={compareOriginal} onCompareOriginal={() => setCompareOriginal(value => !value)} navigationOpen={navigationOpen} onToggleNavigation={() => setNavigationOpen(value => !value)} focused={focused} onToggleFocus={() => { flush(); onToggleFocus(); }} onClose={() => { flush(); onClose(); }} modelLabel={modelLabel} onOpenModelSettings={onOpenModelSettings} onBackup={onBackup} />
++    <ReaderToolbar toolsSlot={toolsSlot} figureSelecting={figureSelecting} onToggleFigure={pdf && onFigureAsk && onOriginalPage ? toggleFigure : undefined} onReturnFromLink={linkHistory.length ? returnFromLink : undefined} contextMode={contextMode} onContextMode={onContextMode} relevantContext={usesRelevantContext(source, contextMode)} onOpenFile={onOpenFile} name={source.name} kind={source.kind} pageCount={source.pages.length} pageIndex={pageIndex} pageInput={pageInput} pageInputRef={pageInputRef} onPageInput={setPageInput} onCommitPage={commitPage} onPage={selectPage} zoom={zoom} onZoom={changeZoom} view={view} onView={switchView} translation={pageTranslation && ptHash ? { view: ptView, status: pageStatus(ptStatus, pageIndex), background, progress: ptProgress, onView: changeView, onRetry: () => { void pageTranslation.retry(ptHash, pageIndex).catch(() => {}); }, onRetranslate: all => { void pageTranslation.retranslate(ptHash, pageIndex, all).catch(() => {}); }, onBackground: value => { setBackground(value); saveBackgroundTranslation(value); } } : undefined} layout={layout} onLayout={switchLayout} appearance={appearance} onAppearance={value => { setCompareOriginal(false); setAppearance(value); }} saved={appearanceSaved && positionSaved} compareOriginal={compareOriginal} onCompareOriginal={() => setCompareOriginal(value => !value)} navigationOpen={navigationOpen} onToggleNavigation={() => setNavigationOpen(value => !value)} onClose={() => { flush(); onClose(); }} modelLabel={modelLabel} onOpenModelSettings={onOpenModelSettings} onBackup={onBackup} />
+     {figureSelecting && <div className="figure-selection-hint" role="status">{t('框选整图，随后可画圈提问；按 Esc 或 Ctrl+Alt+A 取消。')}</div>}
+     <div className="document-reader-body">
+       <ReaderNavigation open={navigationOpen} source={source} annotations={annotationProps.annotations} pageIndex={pageIndex} outline={outline} outlineLoading={loading || outlineLoading} outlineError={outlineError || Boolean(fileError)} outlineTruncated={outlineTruncated} onClose={() => setNavigationOpen(false)} onPage={selectPage} onSearch={selectSearch} onClearSearch={clearSearch} onAnnotation={selectAnnotation} />
+@@ -432,8 +447,8 @@ function PdfDocumentReader({ toolsSlot, source, onClose, focused, onToggleFocus,
+         {view === 'original' && pdf && (continuous ? <div className="reader-continuous-pages">{source.pages.map((p, index) => {
+           const size = pdfPageSize(geometry[index] || geometry[0] || { width: 612, height: 792 }, availableWidth, zoom);
+           const active = nearPages.has(index) || forcedPage === index || openedPage === index || translationPage === index;
+-          return <ReaderPageSlot key={p.versionId} index={index} number={p.pageNumber} width={size.width} height={size.height} empty={!p.text.trim()} register={registerSlot}>{active ? renderSlot(index, size) : null}</ReaderPageSlot>;
+-        })}</div> : <div key={`${source.id}:${pageIndex}:pdf`}>{showTranslated ? <div className='page-translation-view'>{renderSlot(pageIndex, { width: pdfPageSize({ width: 612, height: 792 }, availableWidth, zoom).width })}</div> : renderPage(pageIndex)}</div>)}
++          return <ReaderPageSlot key={p.versionId} index={index} number={p.pageNumber} width={size.width} height={bilingualHeight(index, size)} grow={ptView === 'bilingual' && Boolean(ptHash)} empty={!p.text.trim()} register={registerSlot}>{active ? renderSlot(index, size) : null}</ReaderPageSlot>;
++        })}</div> : <div key={`${source.id}:${pageIndex}:pdf`}>{showTranslated ? <div className='page-translation-view'>{renderSlot(pageIndex, { width: pdfPageSize({ width: 612, height: 792 }, availableWidth, zoom).width })}</div> : renderSlot(pageIndex, { width: 0 })}</div>)}
+         {page && view === 'text' && hasText && <article ref={textRef} className="document-page-text" key={`${source.id}:${pageIndex}:text`}><p className="document-text-page-label">{t("第 {0} 页 · 提取文字", [page.pageNumber])}</p><AnnotatedAnswer {...annotationProps} readerStyle={palette} annotations={(annotationsByPage.get(pageIndex) || []).filter(annotation => !annotation.figure)} messageId={page.messageId} version={version(pageIndex)} plainText /></article>}
+       </div>
+       {openedFigure && pdf && figureSettings && onFigureAsk && <FigureAnnotationPanel key={openedFigure.id} docked={figureDocked} onDockChange={setFigureDocked} annotation={openedFigure} pdf={pdf} palette={palette} settings={figureSettings} disabled={annotationProps.disabled} onClose={() => annotationProps.onOpen(null)} onLocate={() => { pendingNote.current = openedFigure.id; if (openedPage !== pageIndex) jump(openedPage, true); else locateNoteRef.current(); }} onUpdate={patch => annotationProps.onUpdate(openedFigure.id, patch)} onStrokes={strokes => onFigureStrokes?.(openedFigure.id, strokes)} onAsk={(image, profileId) => onFigureAsk(openedFigure.id, image, profileId)} onStop={() => annotationProps.onStop(openedFigure.id)} onReask={action => annotationProps.onReask(openedFigure.id, action)} onDelete={() => annotationProps.onDelete(openedFigure.id)} onReferenceToChat={annotationProps.onReferenceToChat ? () => annotationProps.onReferenceToChat!(openedFigure.id) : undefined} onSettings={onOpenModelSettings} />}
+diff --git a/outputs/client/src/components/PageTranslationSwitch.tsx b/outputs/client/src/components/PageTranslationSwitch.tsx
+index 2dd35f0..0974b09 100644
+--- a/outputs/client/src/components/PageTranslationSwitch.tsx
++++ b/outputs/client/src/components/PageTranslationSwitch.tsx
+@@ -1,33 +1,39 @@
+ import { useState } from 'react';
+ import { t } from '../i18n/locale';
+ import { useLocale } from '../i18n/react';
+-import type { PageState, TranslationProgress } from '../domain/page-translation';
++import { TRANSLATION_VIEWS, type PageState, type TranslationProgress, type TranslationView } from '../domain/page-translation';
+ 
+ // Rolling page translation controls. Kept free of stylesheet imports so
+ // they render in tests; styles live in styles.css.
+-//   PageTranslationSwitch   toolbar: 原文｜譯文, a dot for the current page's state, progress bars
++//   PageTranslationSwitch   toolbar: 原文｜譯文｜對照｜點譯, a dot for the current page's state, progress bars
+ //   PageTranslationSettings reading settings: state text, retry, background choice, re-translate
+ export interface PageTranslationControls {
+-  active: boolean; status: PageState; background: boolean;
+-  onToggle: () => void; onRetry: () => void; onBackground: (value: boolean) => void;
++  view: TranslationView; status: PageState; background: boolean;
++  onView: (value: TranslationView) => void; onRetry: () => void; onBackground: (value: boolean) => void;
+   /** Drops the saved translation of this page (or the whole document) and translates it again. */
+   onRetranslate: (all: boolean) => void;
+   progress?: TranslationProgress;
+ }
+ 
++const VIEW_LABELS: Record<TranslationView, [label: string, title: string]> = {
++  original: ['原文', '原文排版'],
++  translated: ['译文', '译文排版（pdf2zh）'],
++  bilingual: ['对照', '每段原文下方接着译文'],
++  tap: ['点译', '原文排版；点一下段落，在下方显示译文'],
++};
++
+ const NOTES: Partial<Record<PageState, string>> = {
+   running: '正在翻译这一页…', queued: '排队翻译中…', failed: '这一页翻译失败', stopped: '已暂停自动翻译（翻译程序多次结束）',
+ };
+ 
+ export function PageTranslationSwitch({ translation }: { translation: PageTranslationControls }) {
+   useLocale();
+-  const { active, status } = translation;
++  const { view, status } = translation;
+   const note = NOTES[status];
+   return <>
+     <div className="page-translation-switch" data-testid="page-translation-switch">
+       <div className="document-view-switch" role="group" aria-label={t('原文与译文')}>
+-        <button type="button" aria-pressed={!active} onClick={() => { if (active) translation.onToggle(); }}>{t('原文')}</button>
+-        <button type="button" aria-pressed={active} onClick={() => { if (!active) translation.onToggle(); }}>{t('译文')}</button>
++        {TRANSLATION_VIEWS.map(value => <button key={value} type="button" aria-pressed={view === value} title={t(VIEW_LABELS[value][1])} onClick={() => { if (view !== value) translation.onView(value); }}>{t(VIEW_LABELS[value][0])}</button>)}
+       </div>
+       {note && <span className="page-translation-dot" data-state={status} role="status" aria-label={t(note)} title={t(note)} />}
+     </div>
+@@ -40,7 +46,7 @@ export function PageTranslationSwitch({ translation }: { translation: PageTransl
+   const { done, total, batch } = progress;
+   const range = batch ? (batch.pages.length > 1 ? `${batch.pages[0] + 1}–${batch.pages[batch.pages.length - 1] + 1}` : String(batch.pages[0] + 1)) : '';
+   return <div className="page-translation-progress" data-testid="page-translation-progress">
+-    <div className="page-translation-progress-row"><span>{t('译文 {0}/{1} 页', [done, total])}</span><progress aria-label={t('整份文件翻译进度')} max={Math.max(1, total)} value={done} /></div>
++    <div className="page-translation-progress-row" title={t('译文 {0}/{1} 页', [done, total])}><span>{t('译文 {0}%', [total > 0 ? Math.floor(done / total * 100) : 0])}</span><progress aria-label={t('整份文件翻译进度')} max={Math.max(1, total)} value={done} /></div>
+     {batch && <div className="page-translation-progress-row"><span>{t('正在翻第 {0} 页', [range])}</span><progress aria-label={t('这一批翻译进度')} max={1} value={batch.fraction} />{batch.paragraphs && <span>{t('{0}/{1} 段', [batch.paragraphs.done, batch.paragraphs.total])}</span>}</div>}
+   </div>;
+ }
+diff --git a/outputs/client/src/components/ReaderToolbar.tsx b/outputs/client/src/components/ReaderToolbar.tsx
+index 22edb43..0c90ee4 100644
+--- a/outputs/client/src/components/ReaderToolbar.tsx
++++ b/outputs/client/src/components/ReaderToolbar.tsx
+@@ -3,7 +3,7 @@ import { useLocale } from '../i18n/react';
+ import { useEffect, useId, useRef, useState } from 'react';
+ import { createPortal } from 'react-dom';
+ import type { RefObject } from 'react';
+-import { ArrowLeft, ChevronLeft, ChevronRight, Columns2, Crop, Download, Eye, FolderOpen, Maximize2, Minus, PanelLeft, Plus, Settings2, SlidersHorizontal, X } from 'lucide-react';
++import { ArrowLeft, ChevronLeft, ChevronRight, Crop, Download, Eye, FolderOpen, Minus, PanelLeft, Plus, Settings2, SlidersHorizontal, X } from 'lucide-react';
+ import type { ReaderAppearance } from '../domain/reader';
+ import { LanguageSelector } from './LanguageSelector';
+ import { ReaderAppearancePanel } from './ReaderAppearancePanel';
+@@ -23,7 +23,7 @@ interface Props {
+   layout: 'paged' | 'continuous'; onLayout: (value: 'paged' | 'continuous') => void;
+   appearance: ReaderAppearance; onAppearance: (value: ReaderAppearance) => void; saved: boolean;
+   compareOriginal: boolean; onCompareOriginal: () => void;
+-  navigationOpen: boolean; onToggleNavigation: () => void; focused: boolean; onToggleFocus: () => void; onClose: () => void;
++  navigationOpen: boolean; onToggleNavigation: () => void; onClose: () => void;
+   modelLabel?: string; onOpenModelSettings?: () => void; onBackup?: () => void; onOpenFile?: () => void;
+   contextMode: DocumentContextMode; onContextMode: (value: DocumentContextMode) => void; relevantContext: boolean;
+   translation?: PageTranslationControls;
+@@ -67,7 +67,7 @@ export function ReaderToolbar(props: Props) {
+     {ebook && typography && onTypography && <button ref={typographyTrigger} type="button" className="document-tool-button reader-typography-trigger" aria-label={t('电子书排版')} title={t('电子书排版')} aria-expanded={panel === 'typography'} aria-controls={typographyId} onClick={() => setPanel(value => value === 'typography' ? null : 'typography')}><span aria-hidden="true" className="reader-typography-icon">Aa</span><span className="reader-typography-label">{t('排版')}</span></button>}
+     {props.translation && <PageTranslationSwitch translation={props.translation} />}
+     {props.kind === 'pdf' && props.view === 'original' && props.onToggleFigure && <button type="button" className="reader-figure-button" aria-pressed={props.figureSelecting} aria-label={t(props.figureSelecting ? '取消框选图片' : '框选图片提问')} aria-keyshortcuts="Control+Alt+A" title={`${t(props.figureSelecting ? '取消框选图片' : '框选整图，再圈出疑问')} · Ctrl+Alt+A`} onClick={props.onToggleFigure}><Crop size={15} /><span>{t(props.figureSelecting ? '取消框选' : '框选图片')}</span></button>}
+-    <button ref={settingsTrigger} type="button" className="document-icon-button reader-settings-trigger" aria-label={t("阅读设置")} title={t("阅读模式、配色与更多")} aria-controls={settingsId} aria-expanded={panel === 'reading'} onClick={() => setPanel(value => value === 'reading' ? null : 'reading')}><SlidersHorizontal size={18} /><span className="reader-settings-label">{t("阅读设置")}</span></button>
++    <button ref={settingsTrigger} type="button" className="document-icon-button reader-settings-trigger" aria-label={t("阅读设置")} title={t('翻译、阅读模式、配色与更多')} aria-controls={settingsId} aria-expanded={panel === 'reading'} onClick={() => setPanel(value => value === 'reading' ? null : 'reading')}><SlidersHorizontal size={18} /><span className="reader-settings-label">{t("阅读设置")}</span></button>
+   </>;
+   return <>
+     <header className="reader-toolbar" aria-label={t("阅读工具栏")} data-testid="reader-toolbar">
+@@ -82,7 +82,6 @@ export function ReaderToolbar(props: Props) {
+       </div>
+       {(ebook || props.kind === 'pdf' && props.view === 'original') && <div className="document-zoom-controls reader-toolbar-zoom">{zoomControls}</div>}
+       {props.toolsSlot ? createPortal(<div className="topbar-reader-tools">{tools}</div>, props.toolsSlot) : tools}
+-      <button type="button" className="document-icon-button" aria-label={props.focused ? t("显示聊天") : t("专注阅读")} title={props.focused ? t("显示聊天") : t("专注阅读")} onClick={props.onToggleFocus}>{props.focused ? <Columns2 size={18} /> : <Maximize2 size={18} />}</button>
+       <button type="button" className="document-icon-button" aria-label={t("关闭文档阅读")} title={t("关闭文档阅读")} onClick={props.onClose}><X size={19} /></button>
+     </header>
+     {panel === 'typography' && ebook && typography && onTypography && <div ref={panelRef} id={typographyId} role="dialog" aria-label={t('电子书排版')} className="reader-settings ebook-typography-settings">
+diff --git a/outputs/client/src/components/TranslatedPage.tsx b/outputs/client/src/components/TranslatedPage.tsx
+index 3a49a16..8a99f58 100644
+--- a/outputs/client/src/components/TranslatedPage.tsx
++++ b/outputs/client/src/components/TranslatedPage.tsx
+@@ -1,12 +1,13 @@
+ import { useEffect, useRef, useState } from 'react';
+ import type { PDFDocumentProxy } from 'pdfjs-dist';
+-import { loadPdfDocument } from '../adapters/documents';
++import { loadPdfDocument, loadPdfJs } from '../adapters/documents';
+ import { t } from '../i18n/locale';
+ import { translatedRenderScale, type PageState } from '../domain/page-translation';
+ import type { ReaderAppearance } from '../domain/reader';
+ import { paintPdfFrame } from '../adapters/pdf-frame';
+ 
+-// Translated pages are read-only: no annotations, figure selection or quick translation.
++// Translated pages are read-only: no annotations, figure selection or quick translation,
++// but their text layer still allows selecting and copying the translation.
+ 
+ /** Paper and ink the reader shows; `compareOriginal` or the original preset means black on white. */
+ export function readerPaper(appearance: ReaderAppearance, compareOriginal: boolean) {
+@@ -20,6 +21,7 @@ export function readerPaper(appearance: ReaderAppearance, compareOriginal: boole
+  */
+ export function TranslatedPage({ bytes, pageNumber, width, appearance, compareOriginal = false, maxPixels = 16_000_000 }: { bytes: Uint8Array; pageNumber: number; width: number; appearance?: ReaderAppearance; compareOriginal?: boolean; maxPixels?: number }) {
+   const canvasRef = useRef<HTMLCanvasElement>(null);
++  const textRef = useRef<HTMLDivElement>(null);
+   const rasterRef = useRef<ImageData | null>(null);
+   const paint = () => {
+     const canvas = canvasRef.current, raster = rasterRef.current;
+@@ -40,7 +42,7 @@ export function TranslatedPage({ bytes, pageNumber, width, appearance, compareOr
+   useEffect(() => {
+     const canvas = canvasRef.current;
+     if (!pdf || !canvas) return;
+-    let cancelled = false, task: { cancel: () => void; promise: Promise<unknown> } | undefined;
++    let cancelled = false, task: { cancel: () => void; promise: Promise<unknown> } | undefined, layer: { cancel: () => void } | undefined;
+     void pdf.getPage(pageNumber).then(page => {
+       if (cancelled) return;
+       const base = page.getViewport({ scale: 1 });
+@@ -53,20 +55,35 @@ export function TranslatedPage({ bytes, pageNumber, width, appearance, compareOr
+       const context = scratch.getContext('2d', { willReadFrequently: true })!;
+       canvas.style.width = `${Math.floor(viewport.width / density)}px`; canvas.style.height = `${Math.floor(viewport.height / density)}px`;
+       task = page.render({ canvas: scratch, canvasContext: context, viewport });
+-      return task.promise.then(() => {
++      // A missing text layer only loses selection, so it never marks the page as failed.
++      const text = textRef.current;
++      const textLayer = text ? Promise.all([loadPdfJs(), page.getTextContent()]).then(([library, content]) => {
++        if (cancelled) return;
++        const cssViewport = page.getViewport({ scale: scale.css });
++        const container = document.createElement('div');
++        container.className = 'document-text-layer';
++        const created = new library.TextLayer({ container, textContentSource: content, viewport: cssViewport });
++        layer = created;
++        return created.render().then(() => {
++          if (cancelled) return;
++          text.style.setProperty('--total-scale-factor', String(cssViewport.scale * cssViewport.userUnit));
++          text.replaceChildren(container);
++        });
++      }).catch(() => {}) : Promise.resolve();
++      return Promise.all([task.promise.then(() => {
+         if (cancelled) return;
+         rasterRef.current = context.getImageData(0, 0, scratch.width, scratch.height);
+         paintRef.current();
+-      });
++      }), textLayer]);
+     }).catch(() => { if (!cancelled) setError(true); });
+-    return () => { cancelled = true; task?.cancel(); };
++    return () => { cancelled = true; task?.cancel(); layer?.cancel(); };
+   }, [pdf, pageNumber, width, maxPixels]);
+   useEffect(() => { try { paintRef.current(); } catch { setError(true); } }, [appearance?.preset, appearance?.paper, appearance?.ink, appearance?.preserveColors, compareOriginal]);
+   if (error) return <div className="document-reader-empty" role="alert">{t('这一页翻译失败')}</div>;
+-  return <div className="translated-page" data-testid="translated-page"><canvas ref={canvasRef} aria-label={t('译文')} /></div>;
++  return <div className="translated-page" data-testid="translated-page"><canvas ref={canvasRef} aria-label={t('译文')} /><div ref={textRef} className="translated-text" /></div>;
+ }
+ 
+-const SLOT_NOTES: Record<Exclude<PageState, 'done'>, string> = {
++export const SLOT_NOTES: Record<Exclude<PageState, 'done'>, string> = {
+   queued: '排队翻译中…', waiting: '翻到这一页时开始翻译', running: '正在翻译这一页…', failed: '这一页翻译失败', stopped: '已暂停自动翻译（翻译程序多次结束）',
+ };
+ 
+diff --git a/outputs/client/src/domain/bilingual-layout.ts b/outputs/client/src/domain/bilingual-layout.ts
+new file mode 100644
+index 0000000..af3b810
+--- /dev/null
++++ b/outputs/client/src/domain/bilingual-layout.ts
+@@ -0,0 +1,104 @@
++// Layout of the bilingual view: the original page is cut into strips at blank rows and each
++// strip is followed by the translations of the paragraphs in it, so the original keeps its
++// own fonts, figures, formulas and columns. All values are page pixels, top-down.
++
++export interface Box { left: number; top: number; right: number; bottom: number }
++/** A strip of the original page; `paragraphs` are indexes of the boxes whose translation follows it. */
++export interface Band { top: number; bottom: number; paragraphs: number[] }
++export interface Column { left: number; right: number; bands: Band[] }
++/** A full-width part of the page, with one column or several side by side. */
++export interface Section { top: number; bottom: number; columns: Column[] }
++/** Ink tests on the rendered page: any non-paper pixel on row y in [x0, x1), or column x in [y0, y1). */
++export interface Ink { row: (y: number, x0: number, x1: number) => boolean; column: (x: number, y0: number, y1: number) => boolean }
++
++/** A column must be at least this share of its section, so table columns are not taken for text columns. */
++const MIN_COLUMN_SHARE = 0.25;
++/** Paragraph boxes from the PDF and the rendered glyphs differ by a pixel or two. */
++const PAD = 2;
++
++const center = (box: Box) => ({ x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2 });
++
++/** Cut positions inside [from, to): the middle of each run of free positions that has content on both sides. */
++function cutsIn(from: number, to: number, free: (at: number) => boolean): number[] {
++  const cuts: number[] = [];
++  let run = -1, seenContent = false;
++  for (let at = from; at < to; at++) {
++    if (free(at)) { if (run < 0) run = at; continue; }
++    if (run >= 0 && seenContent) cuts.push(Math.floor((run + at) / 2));
++    run = -1; seenContent = true;
++  }
++  return cuts;
++}
++
++const covers = (boxes: Box[], at: number, axis: 'x' | 'y') => boxes.some(b => axis === 'y' ? b.top - PAD < at && at < b.bottom + PAD : b.left - PAD < at && at < b.right + PAD);
++
++function bandsOf(boxes: Box[], indexes: number[], left: number, right: number, top: number, bottom: number, ink: Ink): Band[] {
++  const own = indexes.map(i => boxes[i]);
++  const cuts = cutsIn(top, bottom, y => !covers(own, y, 'y') && !ink.row(y, left, right));
++  const edges = [top, ...cuts, bottom];
++  const bands: Band[] = edges.slice(0, -1).map((y, i) => ({ top: y, bottom: edges[i + 1], paragraphs: [] }));
++  for (const index of indexes) {
++    const y = center(boxes[index]).y;
++    (bands.find(band => y < band.bottom) || bands[bands.length - 1]).paragraphs.push(index);
++  }
++  // A strip without translations is drawn together with the next one: fewer pieces, same picture.
++  const merged: Band[] = [];
++  for (const band of bands) {
++    const last = merged[merged.length - 1];
++    if (last && !last.paragraphs.length) { last.bottom = band.bottom; last.paragraphs = band.paragraphs; }
++    else merged.push({ ...band });
++  }
++  for (const band of merged) band.paragraphs.sort((a, b) => boxes[a].top - boxes[b].top || boxes[a].left - boxes[b].left);
++  return merged;
++}
++
++export function layoutBilingual(boxes: Box[], width: number, height: number, ink: Ink): Section[] {
++  const all = boxes.map((_, i) => i);
++  const rows = cutsIn(0, height, y => !covers(boxes, y, 'y') && !ink.row(y, 0, width));
++  const edges = [0, ...rows, height];
++  return edges.slice(0, -1).map((top, s) => {
++    const bottom = edges[s + 1];
++    const inside = all.filter(i => { const y = center(boxes[i]).y; return y >= top && y < bottom; });
++    const own = inside.map(i => boxes[i]);
++    const candidates = cutsIn(0, width, x => !covers(own, x, 'x') && !ink.column(x, top, bottom));
++    // Keep a column cut only when both sides are wide, both hold something (a paragraph, or a
++    // figure beside a paragraph) and at least one side has a paragraph to translate.
++    const cuts: number[] = [];
++    let start = 0;
++    const paragraphsIn = (x0: number, x1: number) => inside.some(i => center(boxes[i]).x >= x0 && center(boxes[i]).x < x1);
++    const inkIn = (x0: number, x1: number) => { for (let x = x0; x < x1; x++) if (ink.column(x, top, bottom)) return true; return false; };
++    for (const cut of candidates) {
++      if (cut - start < width * MIN_COLUMN_SHARE || width - cut < width * MIN_COLUMN_SHARE) continue;
++      const left = paragraphsIn(start, cut), right = paragraphsIn(cut, width);
++      if ((left || right) && (left || inkIn(start, cut)) && (right || inkIn(cut, width))) { cuts.push(cut); start = cut; }
++    }
++    const xs = [0, ...cuts, width];
++    const columns = xs.slice(0, -1).map((left, c) => {
++      const right = xs[c + 1];
++      const mine = inside.filter(i => { const x = center(boxes[i]).x; return x >= left && x < right; });
++      return { left, right, bands: bandsOf(boxes, mine, left, right, top, bottom, ink) };
++    });
++    return { top, bottom, columns };
++  });
++}
++
++/**
++ * Where the translations below a strip go: paragraphs that overlap horizontally are stacked in
++ * one group, and each group spans from its own left edge to the next group's, so a table's
++ * columns stay side by side and a narrow cell still gets room for its translation.
++ */
++export function translationGroups(boxes: Box[], paragraphs: number[], left: number, right: number): { left: number; right: number; paragraphs: number[] }[] {
++  const groups: { left: number; right: number; paragraphs: number[] }[] = [];
++  for (const index of [...paragraphs].sort((a, b) => boxes[a].left - boxes[b].left)) {
++    const box = boxes[index];
++    const group = groups.find(g => box.left < g.right && box.right > g.left);
++    if (group) { group.paragraphs.push(index); group.left = Math.min(group.left, box.left); group.right = Math.max(group.right, box.right); }
++    else groups.push({ left: box.left, right: box.right, paragraphs: [index] });
++  }
++  groups.sort((a, b) => a.left - b.left);
++  return groups.map((group, i) => ({
++    left: Math.max(left, group.left),
++    right: i + 1 < groups.length ? groups[i + 1].left : right,
++    paragraphs: group.paragraphs.sort((a, b) => boxes[a].top - boxes[b].top),
++  }));
++}
+diff --git a/outputs/client/src/domain/page-translation.ts b/outputs/client/src/domain/page-translation.ts
+index 10c9657..f5c50ac 100644
+--- a/outputs/client/src/domain/page-translation.ts
++++ b/outputs/client/src/domain/page-translation.ts
+@@ -76,3 +76,29 @@ export function translatedRenderScale(page: { width: number; height: number }, w
+   const output = Math.min(density || 1, 2, Math.sqrt(maxPixels / (page.width * css * page.height * css)));
+   return { css, pixels: css * output };
+ }
++
++/** How a translated document is shown: the original, pdf2zh's translated page, each original
++ * paragraph followed by its translation, or the original with a tapped paragraph's translation. */
++export type TranslationView = 'original' | 'translated' | 'bilingual' | 'tap';
++export const TRANSLATION_VIEWS: readonly TranslationView[] = ['original', 'translated', 'bilingual', 'tap'];
++
++/** One translated paragraph; `box` is [x0, y0, x1, y1] in PDF points with the origin at the bottom left. */
++export interface PageParagraph { src: string; dst: string; box: [number, number, number, number] }
++export interface PageParagraphs { width: number; height: number; paragraphs: PageParagraph[] }
++
++/**
++ * The paragraph under a point given as fractions of the page (0..1 from the top left), or -1.
++ * Boxes are padded slightly because a click between two lines of a paragraph is still in it;
++ * when boxes overlap, the smallest wins (a list item inside a larger block).
++ */
++export function paragraphAt(data: PageParagraphs, fx: number, fy: number, pad = 3): number {
++  const x = fx * data.width, y = (1 - fy) * data.height;
++  let best = -1, bestArea = Infinity;
++  data.paragraphs.forEach((paragraph, index) => {
++    const [x0, y0, x1, y1] = paragraph.box;
++    if (x < x0 - pad || x > x1 + pad || y < y0 - pad || y > y1 + pad) return;
++    const area = (x1 - x0) * (y1 - y0);
++    if (area < bestArea) { best = index; bestArea = area; }
++  });
++  return best;
++}
+diff --git a/outputs/client/src/i18n/messages.ts b/outputs/client/src/i18n/messages.ts
+index 97acfc2..51e7c27 100644
+--- a/outputs/client/src/i18n/messages.ts
++++ b/outputs/client/src/i18n/messages.ts
+@@ -202,6 +202,24 @@ export const english: Record<string, string> = {
+   "正在翻译这一页…": "Translating this page…",
+   "排队翻译中…": "Queued for translation…",
+   "译文 {0}/{1} 页": "Translated {0}/{1} pages",
++  "译文 {0}%": "Translated {0}%",
++  "尚未翻译": "Not translated yet",
++  "这一页没有可提取的文字。": "This page has no extractable text.",
++  "翻译、阅读模式、配色与更多": "Translation, reading mode, colours and more",
++  "并排": "Split",
++  "只显示聊天": "Chat only",
++  "文档与聊天并排": "Document and chat side by side",
++  "只显示文档": "Document only",
++  "聊天": "Chat",
++  "对照": "Bilingual",
++  "点译": "Tap",
++  "原文排版": "Original layout",
++  "译文排版（pdf2zh）": "Translated layout (pdf2zh)",
++  "每段原文下方接着译文": "Each original paragraph followed by its translation",
++  "原文排版；点一下段落，在下方显示译文": "Original layout; tap a paragraph to show its translation below it",
++  "这一页的译文是旧版，没有段落资料。在阅读设置按“重新翻译：这一页”后即可对照。": "This page was translated before paragraphs were recorded. Use “Re-translate: this page” in reading settings to compare.",
++  "这一页没有可翻译的段落。": "This page has no paragraphs to translate.",
++  "段落译文": "Paragraph translation",
+   "正在翻第 {0} 页": "Translating page {0}",
+   "{0}/{1} 段": "{0}/{1} paragraphs",
+   "整份文件翻译进度": "Document translation progress",
+@@ -218,6 +236,8 @@ export const english: Record<string, string> = {
+   "对话字体大小": "Chat text size",
+   "缩小对话字体": "Smaller chat text",
+   "放大对话字体": "Larger chat text",
++  "缩小对话字体（Ctrl+滚轮）": "Smaller chat text (Ctrl+wheel)",
++  "放大对话字体（Ctrl+滚轮）": "Larger chat text (Ctrl+wheel)",
+   "已暂停自动翻译（翻译程序多次结束）": "Auto-translation paused (the translator stopped repeatedly)",
+   "自定义（已修改）": "Custom (edited)",
+   "学术论文（默认）": "Academic paper (default)",
+diff --git a/outputs/client/src/i18n/traditional.ts b/outputs/client/src/i18n/traditional.ts
+index 3f6cc16..020f107 100644
+--- a/outputs/client/src/i18n/traditional.ts
++++ b/outputs/client/src/i18n/traditional.ts
+@@ -202,6 +202,24 @@ export const traditional: Record<string, string> = {
+   "正在翻译这一页…": "正在翻譯這一頁…",
+   "排队翻译中…": "排隊翻譯中…",
+   "译文 {0}/{1} 页": "譯文 {0}/{1} 頁",
++  "译文 {0}%": "譯文 {0}%",
++  "尚未翻译": "尚未翻譯",
++  "这一页没有可提取的文字。": "這一頁沒有可擷取的文字。",
++  "翻译、阅读模式、配色与更多": "翻譯、閱讀模式、配色與更多",
++  "并排": "並排",
++  "只显示聊天": "只顯示聊天",
++  "文档与聊天并排": "文件與聊天並排",
++  "只显示文档": "只顯示文件",
++  "聊天": "聊天",
++  "对照": "對照",
++  "点译": "點譯",
++  "原文排版": "原文排版",
++  "译文排版（pdf2zh）": "譯文排版（pdf2zh）",
++  "每段原文下方接着译文": "每段原文下方接著譯文",
++  "原文排版；点一下段落，在下方显示译文": "原文排版；點一下段落，在下方顯示譯文",
++  "这一页的译文是旧版，没有段落资料。在阅读设置按“重新翻译：这一页”后即可对照。": "這一頁的譯文是舊版，沒有段落資料。在閱讀設定按「重新翻譯：這一頁」後即可對照。",
++  "这一页没有可翻译的段落。": "這一頁沒有可翻譯的段落。",
++  "段落译文": "段落譯文",
+   "正在翻第 {0} 页": "正在翻第 {0} 頁",
+   "{0}/{1} 段": "{0}/{1} 段",
+   "整份文件翻译进度": "整份文件翻譯進度",
+@@ -218,6 +236,8 @@ export const traditional: Record<string, string> = {
+   "对话字体大小": "對話字體大小",
+   "缩小对话字体": "縮小對話字體",
+   "放大对话字体": "放大對話字體",
++  "缩小对话字体（Ctrl+滚轮）": "縮小對話字體（Ctrl+滾輪）",
++  "放大对话字体（Ctrl+滚轮）": "放大對話字體（Ctrl+滾輪）",
+   "已暂停自动翻译（翻译程序多次结束）": "已暫停自動翻譯（翻譯程式多次結束）",
+   "自定义（已修改）": "自訂（已修改）",
+   "学术论文（默认）": "學術論文（預設）",
+diff --git a/outputs/client/src/styles.css b/outputs/client/src/styles.css
+index 044a59c..b2ac3bd 100644
+--- a/outputs/client/src/styles.css
++++ b/outputs/client/src/styles.css
+@@ -144,6 +144,7 @@ button svg { flex-shrink: 0; }
+ .composer-quick-actions .upload-document-button:hover { color: var(--ls-text); background: var(--ls-surface); }
+ .composer-quick-actions button:focus-visible { outline: 2px solid var(--ls-focus); outline-offset: 2px; }
+ .composer-quick-actions button:disabled { opacity: .45; cursor: not-allowed; }
++.chat-font-controls { display: inline-flex; align-items: center; }
+ .composer-model-controls { display: flex; align-items: center; flex: 0 1 220px; min-width: 72px; margin-left: auto; color: var(--ls-muted); font-size: 11px; }
+ .composer-model-controls .composer-model-select > select.field-input { min-width: 0; min-height: 30px; max-width: 100%; padding: 5px 29px 5px 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--ls-text); font: inherit; line-height: 1.5; }
+ .composer-model-controls .composer-model-select > select.field-input:hover { background: var(--ls-surface); }
+@@ -286,6 +287,8 @@ button svg { flex-shrink: 0; }
+ .reader-mode-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 6px 9px; border: 0; background: transparent; color: var(--ls-text); font: inherit; font-size: 11px; white-space: nowrap; }
+ .reader-mode-button + .reader-mode-button { border-left: 1px solid var(--ls-border); }
+ .reader-mode-button:hover { background: var(--ls-surface); }
++.reader-mode-button[aria-pressed="true"] { background: var(--ls-accent); color: var(--ls-on-accent); }
++.reader-mode-button:disabled { opacity: .45; cursor: not-allowed; }
+ .reader-mode-button:focus-visible { outline-offset: -3px; }
+ @media (max-width: 760px) { .reader-mode-button > span { display: none; } .topbar-actions > .translation-trigger > span { display: none; } }
+ .conversation-row { display: flex; align-items: center; border-radius: 7px; margin-bottom: 5px; }
+@@ -471,7 +474,24 @@ body.pane-resizing iframe, body.pane-resizing canvas { pointer-events: none; }
+ .page-translation-background input { margin: 0; cursor: pointer; }
+ .page-translation-note { display: flex; align-items: center; gap: 8px; }
+ .page-translation-view { display: flex; justify-content: center; padding: 16px 0; min-width: fit-content; }
+-.translated-page { flex: none; }
++.translated-page { flex: none; position: relative; }
++.translated-text { position: absolute; inset: 0; }
++.bilingual-page { position: relative; box-sizing: border-box; user-select: text; }
++.bilingual-placeholder { aspect-ratio: 612 / 792; }
++.bilingual-section { display: flex; align-items: flex-start; }
++.bilingual-column { flex: none; min-width: 0; }
++.bilingual-strip { display: block; }
++.bilingual-translations { display: grid; align-items: start; padding: .25em 0 .7em; font-size: var(--bilingual-font, 14px); line-height: 1.6; }
++.bilingual-group { min-width: 0; padding-right: .8em; }
++.bilingual-group[data-narrow] { font-size: .88em; }
++.bilingual-translation { margin: 0 0 .35em; padding: .15em 0 .15em .6em; border-left: 3px solid color-mix(in srgb, var(--ls-accent) 55%, transparent); background: color-mix(in srgb, var(--ls-accent) 6%, transparent); white-space: pre-wrap; overflow-wrap: anywhere; }
++.bilingual-note { margin: 2em 0; font-size: 13px; opacity: .7; text-align: center; }
++.bilingual-pending { position: absolute; z-index: 2; left: 50%; top: 8px; transform: translateX(-50%); white-space: nowrap; box-shadow: 0 1px 4px rgb(0 0 0 / .15); background: var(--ls-panel) !important; display: flex; align-items: center; gap: 8px; margin: 0 0 1em; padding: 4px 9px; border-radius: 6px; background: color-mix(in srgb, currentColor 7%, transparent); font-size: 12px; opacity: .8; }
++.bilingual-pending progress { width: 120px; height: 6px; }
++.tap-translation { position: relative; }
++.tap-translation-mark { position: absolute; z-index: 3; pointer-events: none; border-radius: 3px; background: color-mix(in srgb, #e3b341 22%, transparent); outline: 1px solid color-mix(in srgb, #b8862a 50%, transparent); }
++.tap-translation-popover { position: absolute; z-index: 4; box-sizing: border-box; max-width: 100%; padding: 9px 12px; border: 1px solid var(--ls-border-strong); border-radius: 8px; background: var(--ls-panel); color: var(--ls-ink); box-shadow: 0 6px 18px rgb(80 50 10 / .22); font-size: 14px; line-height: 1.7; white-space: pre-wrap; user-select: text; }
++.tap-translation-note { position: absolute; z-index: 3; left: 50%; top: 8px; transform: translateX(-50%); margin: 0; padding: 5px 10px; border-radius: 6px; background: var(--ls-panel); color: var(--ls-text); font-size: 11px; box-shadow: 0 1px 4px rgb(0 0 0 / .15); }
+ .translated-page canvas { display: block; background: #fff; box-shadow: 0 1px 4px rgb(0 0 0 / .18); }
+ /* Paper and ink come inline from the reader palette, like original pages. */
+ .translated-slot { position: relative; display: flex; align-items: flex-start; justify-content: center; overflow: hidden; }
+diff --git a/outputs/client/tests/bilingual-layout.test.ts b/outputs/client/tests/bilingual-layout.test.ts
+new file mode 100644
+index 0000000..1ae3efb
+--- /dev/null
++++ b/outputs/client/tests/bilingual-layout.test.ts
+@@ -0,0 +1,53 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { layoutBilingual, translationGroups, type Box, type Ink } from '../src/domain/bilingual-layout';
++
++/** Ink exactly where the boxes (and extra drawings) are. */
++function inkOf(shapes: Box[]): Ink {
++  const hit = (x0: number, y0: number, x1: number, y1: number) => shapes.some(s => s.left < x1 && s.right > x0 && s.top < y1 && s.bottom > y0);
++  return { row: (y, x0, x1) => hit(x0, y, x1, y + 1), column: (x, y0, y1) => hit(x, y0, x + 1, y1) };
++}
++const box = (left: number, top: number, right: number, bottom: number): Box => ({ left, top, right, bottom });
++
++test('a single column page gets one strip per paragraph', () => {
++  const boxes = [box(50, 40, 550, 60), box(50, 100, 550, 200), box(50, 240, 550, 300)];
++  const [section, ...rest] = layoutBilingual(boxes, 600, 800, inkOf(boxes));
++  assert.equal(rest.length, 2);
++  assert.equal(section.columns.length, 1);
++  const bands = layoutBilingual(boxes, 600, 800, inkOf(boxes)).flatMap(s => s.columns.flatMap(c => c.bands));
++  assert.deepEqual(bands.map(b => b.paragraphs), [[0], [1], [2]]);
++  assert.equal(bands.at(-1)!.bottom, 800, 'the page bottom stays with the last strip');
++});
++
++test('two text columns are cut separately so each translation stays in its column', () => {
++  const title = box(50, 30, 550, 50);
++  const left = [box(40, 80, 290, 200), box(40, 230, 290, 400)], right = [box(310, 80, 560, 300), box(310, 330, 560, 420)];
++  const boxes = [title, ...left, ...right];
++  const sections = layoutBilingual(boxes, 600, 800, inkOf(boxes));
++  const body = sections.find(s => s.columns.length === 2)!;
++  assert.ok(body, 'the body is split into two columns');
++  assert.deepEqual(body.columns.map(c => c.bands.map(b => b.paragraphs)), [[[1], [2]], [[3], [4]]]);
++});
++
++test('a figure is never cut, even where a paragraph ends beside it', () => {
++  const text = box(50, 40, 550, 60), figure = box(50, 70, 550, 300), caption = box(50, 310, 550, 325);
++  const sections = layoutBilingual([text, caption], 600, 800, inkOf([text, figure, caption]));
++  const cuts = sections.flatMap(s => s.columns.flatMap(c => c.bands.map(b => b.bottom)));
++  assert.ok(cuts.every(y => y <= 70 || y >= 300), `cut through the figure: ${cuts}`);
++});
++
++test('table columns are not mistaken for text columns, and their translations sit side by side', () => {
++  const cells = [box(60, 100, 90, 110), box(160, 100, 260, 110), box(60, 120, 90, 130), box(160, 120, 260, 130)];
++  const sections = layoutBilingual(cells, 600, 800, inkOf(cells));
++  assert.ok(sections.every(s => s.columns.length === 1));
++  const groups = translationGroups(cells, [0, 1, 2, 3], 0, 600);
++  assert.deepEqual(groups.map(g => g.paragraphs), [[0, 2], [1, 3]]);
++  assert.deepEqual(groups.map(g => [g.left, g.right]), [[60, 160], [160, 600]], 'a narrow cell gets room up to the next column');
++});
++
++test('a paragraph beside a figure keeps its translation in its own column', () => {
++  const paragraph = box(40, 100, 290, 200), figure = box(310, 100, 560, 260);
++  const section = layoutBilingual([paragraph], 600, 800, inkOf([paragraph, figure])).find(s => s.columns.length === 2);
++  assert.ok(section, 'split into the text column and the figure column');
++  assert.deepEqual(section.columns.map(c => c.bands.flatMap(b => b.paragraphs)), [[0], []]);
++});
+diff --git a/outputs/client/tests/page-translation-reader.test.ts b/outputs/client/tests/page-translation-reader.test.ts
+index 7552e8c..c079739 100644
+--- a/outputs/client/tests/page-translation-reader.test.ts
++++ b/outputs/client/tests/page-translation-reader.test.ts
+@@ -41,14 +41,14 @@ test('background translation is on by default and the choice is remembered', ()
+ function render(translation: any) { return renderToStaticMarkup(createElement(PageTranslationSwitch, { translation })); }
+ const noop = () => {};
+ function settings(translation: any) { return renderToStaticMarkup(createElement(PageTranslationSettings, { translation })); }
+-const controls = (status: string, extra: object = {}) => ({ active: true, status, background: true, onToggle: noop, onRetry: noop, onBackground: noop, ...extra });
++const controls = (status: string, extra: object = {}) => ({ view: 'translated', status, background: true, onView: noop, onRetry: noop, onBackground: noop, ...extra });
+ 
+ test('the original | translation switch shows which side is active', () => {
+-  const off = render({ active: false, status: 'running', background: true, onToggle: noop, onRetry: noop, onBackground: noop });
++  const off = render({ view: 'original', status: 'running', background: true, onView: noop, onRetry: noop, onBackground: noop });
+   assert.match(off, /data-testid="page-translation-switch"/);
+   assert.match(off, /aria-pressed="true"[^>]*>原文</);
+   assert.match(off, /aria-pressed="false"[^>]*>譯文</);
+-  const on = render({ active: true, status: 'done', background: true, onToggle: noop, onRetry: noop, onBackground: noop });
++  const on = render({ view: 'translated', status: 'done', background: true, onView: noop, onRetry: noop, onBackground: noop });
+   assert.match(on, /aria-pressed="true"[^>]*>譯文</);
+ });
+ 
+@@ -128,4 +128,25 @@ test('the toolbar shows the document and batch progress', () => {
+   assert.match(markup, /譯文 2\/40 頁/);
+   assert.match(markup, /正在翻第 3–4 頁/);
+   assert.match(markup, /5\/20 段/);
+-});
+\ No newline at end of file
++});
++test('the switch offers original, translation, bilingual and tap views', () => {
++  const base = { status: 'done', background: true, onView: noop, onRetry: noop, onBackground: noop };
++  const markup = render({ ...base, view: 'bilingual' });
++  for (const label of ['原文', '譯文', '點譯']) assert.match(markup, new RegExp(`aria-pressed="false"[^>]*>${label}<`));
++  assert.match(markup, /aria-pressed="true"[^>]*>對照</);
++  assert.match(render({ ...base, view: 'tap' }), /aria-pressed="true"[^>]*>點譯</);
++});
++
++test('the bilingual view of a page not yet translated says so and shows its progress', async () => {
++  const { BandedBilingualPage } = await import('../src/components/BandedBilingualPage');
++  const markup = renderToStaticMarkup(createElement(BandedBilingualPage, { pdf: {} as any, pageNumber: 2, hash: 'a'.repeat(64), page: 1, state: 'running', paragraphs: { done: 2, total: 5 }, width: 612, readParagraphs: async () => null }));
++  assert.match(markup, /尚未翻譯 · 正在翻譯這一頁…/);
++  assert.match(markup, /2\/5 段/);
++});
++
++test('the tap view shows the original page unchanged', async () => {
++  const { TapTranslation } = await import('../src/components/BilingualPage');
++  const markup = renderToStaticMarkup(createElement(TapTranslation, { hash: 'a'.repeat(64), page: 1, state: 'done', readParagraphs: async () => null } as any, createElement('div', { className: 'original-page' })));
++  assert.match(markup, /data-testid="tap-translation"[^>]*><div class="original-page">/);
++  assert.doesNotMatch(markup, /tap-translation-popover/);
++});
+diff --git a/outputs/client/tests/page-translation-store.test.ts b/outputs/client/tests/page-translation-store.test.ts
+index 9f733f6..c8b4890 100644
+--- a/outputs/client/tests/page-translation-store.test.ts
++++ b/outputs/client/tests/page-translation-store.test.ts
+@@ -118,4 +118,33 @@ test('clearing pages forgets them and deletes batch files nothing refers to', as
+     assert.equal(existsSync(one), false);
+     assert.equal(existsSync(store.sourcePath(hash)), true);
+   } finally { dir.close(); }
+-});
+\ No newline at end of file
++});
++test('paragraphs are read from the batch beside its PDF and removed with it', async () => {
++  const dir = folder();
++  try {
++    const store = createPageTranslationStore({ directory: dir.directory, limitBytes: 1e9 });
++    await store.open(hash, source);
++    const file = store.batchPath(hash, [0, 1]);
++    const paragraph = { src: 'Hello', dst: '你好', box: [72, 600, 300, 620] };
++    writeFileSync(file, 'BATCH');
++    writeFileSync(file.replace(/\.pdf$/, '.json'), JSON.stringify({ schemaVersion: 1, pages: { 1: { width: 612, height: 792, paragraphs: [paragraph] } } }));
++    await store.recordBatch(hash, [0, 1], file);
++    assert.deepEqual(await store.readParagraphs(hash, 1), { width: 612, height: 792, paragraphs: [paragraph] });
++    assert.equal(await store.readParagraphs(hash, 0), null, 'a page pdf2zh did not lay out has no paragraphs');
++    assert.equal(await store.readParagraphs(hash, 5), null);
++    await store.clear(hash, null);
++    assert.equal(existsSync(file.replace(/\.pdf$/, '.json')), false);
++  } finally { dir.close(); }
++});
++
++test('a batch made before paragraphs were recorded has none', async () => {
++  const dir = folder();
++  try {
++    const store = createPageTranslationStore({ directory: dir.directory, limitBytes: 1e9 });
++    await store.open(hash, source);
++    const file = store.batchPath(hash, [0]);
++    writeFileSync(file, 'BATCH');
++    await store.recordBatch(hash, [0], file);
++    assert.equal(await store.readParagraphs(hash, 0), null);
++  } finally { dir.close(); }
++});
+diff --git a/outputs/client/tests/page-translation.test.ts b/outputs/client/tests/page-translation.test.ts
+index 47c4031..217f135 100644
+--- a/outputs/client/tests/page-translation.test.ts
++++ b/outputs/client/tests/page-translation.test.ts
+@@ -424,4 +424,15 @@ test('paragraph progress from the worker reaches the status of the running batch
+   assert.deepEqual(last(h.statuses).running, [0, 1, 2]);
+   await h.worker().reply({ id: request.id, ok: true });
+   assert.equal(last(h.statuses).progress, undefined);
+-});
+\ No newline at end of file
++});
++test('a tap finds the paragraph under it, preferring the smallest box', async () => {
++  const { paragraphAt } = await import('../src/domain/page-translation');
++  const data = { width: 600, height: 800, paragraphs: [
++    { src: 'block', dst: '區塊', box: [50, 400, 550, 700] as [number, number, number, number] },
++    { src: 'item', dst: '項目', box: [60, 600, 300, 620] as [number, number, number, number] },
++  ] };
++  assert.equal(paragraphAt(data, 100 / 600, (800 - 610) / 800), 1, 'inside both: the list item');
++  assert.equal(paragraphAt(data, 400 / 600, (800 - 500) / 800), 0);
++  assert.equal(paragraphAt(data, 10 / 600, 10 / 800), -1, 'margin');
++  assert.equal(paragraphAt(data, 100 / 600, (800 - 622) / 800), 1, 'just above the item counts as the item');
++});
+-- 
+2.56.0.windows.4
+

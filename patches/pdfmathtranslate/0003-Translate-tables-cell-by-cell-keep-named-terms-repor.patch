@@ -1,0 +1,409 @@
+From 5c5d9b5c17b26a3a6cb0acb9d2e5d4b6d6d04aa1 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Mon, 30 Nov 2026 15:09:38 +0800
+Subject: [PATCH] Translate tables cell by cell, keep named terms, report
+ paragraphs
+
+- Layout boxes classed "table" are translated instead of kept: inside them a
+  line break or a gap wider than about one character starts a new cell
+  (TranslateConverter.table_classes); text without letters is not sent
+- pdf2zh/terms.py finds acronyms, CamelCase, identifiers, hex numbers and a
+  user term list in each paragraph; the prompt's $terms names them to keep;
+  the user list is part of the cache key
+- translate_stream(paragraph_texts=...) reports each page's paragraphs
+  (source, translation, box) for a bilingual view
+- Line wrapping keeps Latin words whole instead of splitting them
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ pdf2zh/converter.py    | 67 +++++++++++++++++++++++++++++++++++++++---
+ pdf2zh/high_level.py   | 15 ++++++++--
+ pdf2zh/terms.py        | 65 ++++++++++++++++++++++++++++++++++++++++
+ pdf2zh/translator.py   |  5 ++++
+ test/test_converter.py | 22 +++++++++++++-
+ test/test_terms.py     | 31 +++++++++++++++++++
+ 6 files changed, 198 insertions(+), 7 deletions(-)
+ create mode 100644 pdf2zh/terms.py
+ create mode 100644 test/test_terms.py
+
+diff --git a/pdf2zh/converter.py b/pdf2zh/converter.py
+index e6e230a8..c26856b9 100644
+--- a/pdf2zh/converter.py
++++ b/pdf2zh/converter.py
+@@ -82,6 +82,39 @@ def fit_leaders(text: str, width: float, measure) -> str:
+     return f"{title} {'.' * dots} {number}"
+ 
+ 
++FORMULA_MARK = re.compile(r"\{\s*v([\d\s]+)\}", re.IGNORECASE)
++
++
++def is_word_char(ch: str) -> bool:
++    """A character of a Latin word or number, which line wrapping keeps together."""
++    return ch.isascii() and (ch.isalnum() or ch in "_-.'")
++
++
++def page_paragraphs(sources, translations, paragraphs, formulas):
++    """Each translated paragraph of a page as {src, dst, box} for a bilingual view.
++
++    `box` is [x0, y0, x1, y1] in PDF user space (origin bottom left). Formula marks
++    {vN} are replaced with the formula's own characters, which may be approximate.
++    """
++    def expand(text):
++        def formula(match):
++            try:
++                return "".join(ch.get_text() for ch in formulas[int(match.group(1).replace(" ", ""))])
++            except (IndexError, ValueError):
++                return ""
++        return FORMULA_MARK.sub(formula, text)
++
++    result = []
++    for src, dst, box in zip(sources, translations, paragraphs):
++        if not any(ch.isalpha() for ch in FORMULA_MARK.sub("", src)):
++            continue
++        result.append({
++            "src": expand(src).strip(), "dst": expand(dst).strip(),
++            "box": [round(box.x0, 2), round(box.y0, 2), round(box.x1, 2), round(box.y1, 2)],
++        })
++    return result
++
++
+ def is_hard_break(line: str, next_line: str) -> bool:
+     """Whether a line break inside one layout box ends the paragraph."""
+     return bool(TOC_ENTRY.search(line) or ENUMERATOR.match(next_line))
+@@ -307,6 +340,8 @@ class TranslateConverter(PDFConverterEx):
+         self.vchar = vchar
+         self.thread = thread
+         self.layout = layout
++        # Layout classes of table boxes per page: each table cell is its own paragraph.
++        self.table_classes: dict[int, set[int]] = {}
+         self.noto_name = noto_name
+         self.noto = noto
+         self.perf = None
+@@ -399,6 +434,7 @@ class TranslateConverter(PDFConverterEx):
+             classes = snap_classes(chars, [layout[np.clip(int(c.y0), 0, h - 1), np.clip(int(c.x0), 0, w - 1)] for c in chars])
+             char_class = dict(zip(positions, classes))   # children index -> class
+         line: str = ""                  # 当前行已读入的文字
++        table_classes = self.table_classes.get(ltpage.pageid, set())
+         for index, child in enumerate(children):
+             if isinstance(child, LTChar):
+                 cur_v = False
+@@ -450,7 +486,12 @@ class TranslateConverter(PDFConverterEx):
+                 # 当前字符不属于公式或当前字符是公式的第一个字符
+                 if not vstk:
+                     hard = False
+-                    if cls == xt_cls:               # 当前字符与前一个字符属于同一段落
++                    if cls == xt_cls and cls in table_classes:
++                        # A table cell ends at a line break or at a gap wider than about one character.
++                        hard = child.y1 < xt.y0 or child.x1 < xt.x0 or child.x0 > xt.x1 + max(child.size, xt.size) * 0.9
++                        if not hard and child.x0 > xt.x1 + 1:
++                            sstk[-1] += " "
++                    elif cls == xt_cls:             # 当前字符与前一个字符属于同一段落
+                         if child.x0 > xt.x1 + 1:    # 添加行内空格
+                             # A short line followed by an indented one also lands here.
+                             hard = child.y1 < xt.y0 and (is_hard_break(line, peek_line(children, index)) or has_drawn_bullet(marks, child))
+@@ -525,7 +566,8 @@ class TranslateConverter(PDFConverterEx):
+         log.debug("\n==========[SSTACK]==========\n")
+ 
+         def translatable(s: str) -> bool:
+-            return bool(s.strip()) and not re.match(r"^\{v\d+\}$", s)  # 空白和公式不翻译
++            # Blank text, a lone formula and text without letters (numbers in a table) stay as they are.
++            return bool(s.strip()) and not re.match(r"^\{v\d+\}$", s) and any(ch.isalpha() for ch in FORMULA_MARK.sub("", s))
+ 
+         # Paragraph progress of this page for the caller; figures inside the page are not counted.
+         report = getattr(self, "on_progress", None) if isinstance(ltpage, LTPage) else None
+@@ -578,6 +620,12 @@ class TranslateConverter(PDFConverterEx):
+                 max_workers=self.thread
+             ) as executor:
+                 news = list(executor.map(worker, sstk))
++        paragraphs_hook = getattr(self, "on_paragraphs", None) if isinstance(ltpage, LTPage) else None
++        if paragraphs_hook:
++            try:
++                paragraphs_hook(getattr(self, "page_number", None), page_paragraphs(sstk, news, pstk, var), ltpage.width, ltpage.height)
++            except Exception:  # The bilingual view is optional; never fail the page for it.
++                log.debug("paragraph report failed", exc_info=True)
+         if self.perf:
+             self.perf.add("translation", perf_counter() - started)
+             started = perf_counter()
+@@ -634,6 +682,7 @@ class TranslateConverter(PDFConverterEx):
+             tx = x
+             fcur_ = fcur
+             ptr = 0
++            wrap_word = False
+             log.debug(f"< {y} {x} {x0} {x1} {size} {brk} > {sstk[id]} | {new}")
+ 
+             ops_vals: list[dict] = []
+@@ -667,10 +716,20 @@ class TranslateConverter(PDFConverterEx):
+                     else:
+                         adv = self.fontmap[fcur_].char_width(ord(ch)) * size
+                     ptr += 1
++                    # Wrap before a Latin word that does not fit on this line but fits on an empty
++                    # one, instead of splitting it ("POST co" / "de").
++                    if brk and x > x0 and is_word_char(ch) and (ptr == 1 or not is_word_char(new[ptr - 2])):
++                        end = ptr
++                        while end < len(new) and is_word_char(new[end]):
++                            end += 1
++                        word = text_width(new[ptr - 1:end], size)
++                        wrap_word = x + word > x1 + 0.1 * size and word <= x1 - x0
++                wrap = x + adv > x1 + 0.1 * size or wrap_word
++                wrap_word = False
+                 if (                                # 输出文字缓冲区
+                     fcur_ != fcur                   # 1. 字体更新
+                     or vy_regex                     # 2. 插入公式
+-                    or x + adv > x1 + 0.1 * size    # 3. 到达右边界（可能一整行都被符号化，这里需要考虑浮点误差）
++                    or wrap                         # 3. 到达右边界（可能一整行都被符号化，这里需要考虑浮点误差）
+                 ):
+                     if cstk:
+                         ops_vals.append({
+@@ -683,7 +742,7 @@ class TranslateConverter(PDFConverterEx):
+                             "lidx": lidx
+                         })
+                         cstk = ""
+-                if brk and x + adv > x1 + 0.1 * size:  # 到达右边界且原文段落存在换行
++                if brk and wrap:  # 到达右边界且原文段落存在换行
+                     x = x0
+                     lidx += 1
+                 if vy_regex:  # 插入公式
+diff --git a/pdf2zh/high_level.py b/pdf2zh/high_level.py
+index 6b2e859a..d11170ae 100644
+--- a/pdf2zh/high_level.py
++++ b/pdf2zh/high_level.py
+@@ -99,6 +99,7 @@ def translate_patch(
+     perf=None,
+     text_items=None,
+     paragraph_progress=None,
++    paragraph_texts=None,
+     **kwarg: Any,
+ ) -> None:
+     if ultrafast and not thread:
+@@ -126,6 +127,8 @@ def translate_patch(
+     device.cancellation_event = cancellation_event
+     # Called as (done, total) for each page's paragraphs: (0, total) when a page starts.
+     device.on_progress = paragraph_progress
++    # Called as (page, paragraphs, width, height) once a page is translated; page is 0-based.
++    device.on_paragraphs = paragraph_texts
+     device.translator.no_cache = ultrafast and ignore_cache
+     obj_patch = {}
+     interpreter = PDFPageInterpreterEx(rsrcmgr, device, obj_patch)
+@@ -202,11 +205,16 @@ def translate_patch(
+                 vcls = [
+                     "abandon",
+                     "figure",
+-                    "table",
+                     "isolate_formula",
+                     "formula_caption",
+                 ]
+-                for i, d in enumerate(page_layout.boxes):
++                # Tables are translated cell by cell (see TranslateConverter.table_classes). They are
++                # painted after text boxes so a text box detected inside a table does not merge its cells.
++                tables = {i for i, d in enumerate(page_layout.boxes) if page_layout.names[int(d.cls)] == "table"}
++                device.table_classes[page.pageno] = {i + 2 for i in tables}
++                order = [i for i in range(len(page_layout.boxes)) if i not in tables] + sorted(tables)
++                for i in order:
++                    d = page_layout.boxes[i]
+                     if page_layout.names[int(d.cls)] not in vcls:
+                         x0, y0, x1, y1 = d.xyxy.squeeze()
+                         x0, y0, x1, y1 = (
+@@ -232,6 +240,7 @@ def translate_patch(
+             doc_zh.update_object(page.page_xref, "<<>>")
+             doc_zh.update_stream(page.page_xref, b"")
+             doc_zh[page.pageno].set_contents(page.page_xref)
++            device.page_number = page.pageno
+             interpreter.process_page(page)
+             if ultrafast:
+                 pending_pages.append(page)
+@@ -268,6 +277,7 @@ def translate_patch(
+                 if cancellation_event and cancellation_event.is_set():
+                     raise CancelledError("task cancelled")
+                 started = perf_counter()
++                device.page_number = page.pageno
+                 interpreter.process_page(page)
+                 progress.update()
+                 if callback:
+@@ -394,6 +404,7 @@ def translate_stream(
+     ultrafast: bool = False,
+     perf=None,
+     paragraph_progress=None,
++    paragraph_texts=None,
+     **kwarg: Any,
+ ):
+     if ultrafast and not thread:
+diff --git a/pdf2zh/terms.py b/pdf2zh/terms.py
+new file mode 100644
+index 00000000..1c4234e9
+--- /dev/null
++++ b/pdf2zh/terms.py
+@@ -0,0 +1,65 @@
++"""Technical terms that must stay untranslated.
++
++Small models follow "keep technical terms in English" unevenly, so the terms found in each
++paragraph are named explicitly in the prompt ($terms). Terms come from simple shape rules
++(acronyms, CamelCase, identifiers, hex numbers) and from a user list (set_user_terms).
++"""
++import re
++
++_user_terms: list[str] = []
++_user_patterns: list[re.Pattern] = []
++
++# Two or more capitals in one word: BMC, PCIe, GPUs, PowerShell, EDK2.
++_CAPITALS = re.compile(r"\b(?=[A-Za-z0-9]*[A-Z][A-Za-z0-9]*[A-Z])[A-Za-z][A-Za-z0-9]*\b")
++# Letters mixed with digits or underscores: snake_case, x86_64, v2, H100.
++_IDENTIFIER = re.compile(r"\b(?=\w*[A-Za-z])(?=\w*[_\d])[A-Za-z_][\w]*\b")
++_HEX = re.compile(r"\b0x[0-9A-Fa-f]+\b")
++_FORMULA = re.compile(r"\{\s*v[\d\s]+\}", re.IGNORECASE)
++# All-capital words this long are headings or emphasis (INTRODUCTION), not acronyms.
++_LONGEST_ACRONYM = 7
++
++
++def set_user_terms(terms):
++    """Terms from the user's list, kept exactly as they appear in the text (case-insensitive match)."""
++    global _user_terms, _user_patterns
++    _user_terms = sorted({t.strip() for t in terms if t and t.strip()}, key=str.lower)
++    _user_patterns = [re.compile(r"(?<!\w)" + re.escape(t) + r"(?!\w)", re.IGNORECASE) for t in _user_terms]
++
++
++def user_terms() -> list[str]:
++    return list(_user_terms)
++
++
++def read_terms_file(text: str) -> list[str]:
++    """One term per line; blank lines and lines starting with # are ignored."""
++    return [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
++
++
++def find_terms(text: str) -> list[str]:
++    """Terms in `text`, in order of first appearance, without duplicates."""
++    text = _FORMULA.sub(" ", text)
++    found: list[tuple[int, str]] = []
++    for pattern in _user_patterns:
++        found += [(m.start(), m.group(0)) for m in pattern.finditer(text)]
++    for m in _CAPITALS.finditer(text):
++        word = m.group(0)
++        if word.isupper() and word.isalpha() and len(word) > _LONGEST_ACRONYM:
++            continue
++        found.append((m.start(), word))
++    found += [(m.start(), m.group(0)) for m in _IDENTIFIER.finditer(text) if not m.group(0).isdigit()]
++    found += [(m.start(), m.group(0)) for m in _HEX.finditer(text)]
++    seen, result = set(), []
++    for _, term in sorted(found):
++        if term.lower() not in seen and not any(term in kept and term != kept for kept in result):
++            seen.add(term.lower())
++            result.append(term)
++    # A shorter term inside a longer one (DXE inside "DXE phase" from the user list) is implied by it.
++    return [t for t in result if not any(t != other and t.lower() in other.lower() for other in result)]
++
++
++def terms_instruction(text: str) -> str:
++    """The prompt's $terms: a sentence naming the paragraph's terms, or empty."""
++    terms = find_terms(text)
++    if not terms:
++        return ""
++    return "Keep these terms exactly as written, untranslated: " + ", ".join(terms) + "."
+diff --git a/pdf2zh/translator.py b/pdf2zh/translator.py
+index b55f3fad..bbc049c5 100644
+--- a/pdf2zh/translator.py
++++ b/pdf2zh/translator.py
+@@ -22,6 +22,7 @@ from tencentcloud.tmt.v20180321.models import (
+ )
+ from tencentcloud.tmt.v20180321.tmt_client import TmtClient
+ 
++from pdf2zh import terms
+ from pdf2zh.cache import TranslationCache
+ from pdf2zh.config import ConfigManager
+ 
+@@ -60,6 +61,9 @@ class BaseTranslator:
+                 "model": model,
+             },
+         )
++        # The user term list changes translations, so it is part of the cache key; no list keeps old keys.
++        if terms.user_terms():
++            self.cache.add_params("terms", terms.user_terms())
+ 
+     def set_envs(self, envs):
+         # Detach from self.__class__.envs
+@@ -124,6 +128,7 @@ class BaseTranslator:
+                             "lang_in": self.lang_in,
+                             "lang_out": self.lang_out,
+                             "text": text,
++                            "terms": terms.terms_instruction(text),
+                         }
+                     ),
+                 }
+diff --git a/test/test_converter.py b/test/test_converter.py
+index a40a782d..3830d64b 100644
+--- a/test/test_converter.py
++++ b/test/test_converter.py
+@@ -2,7 +2,7 @@ import unittest
+ from unittest.mock import Mock, patch, MagicMock
+ from pdfminer.layout import LTPage, LTChar, LTLine
+ from pdfminer.pdfinterp import PDFResourceManager
+-from pdf2zh.converter import PDFConverterEx, TranslateConverter, fit_leaders, is_hard_break, reading_order, snap_classes
++from pdf2zh.converter import PDFConverterEx, TranslateConverter, fit_leaders, is_hard_break, is_word_char, page_paragraphs, reading_order, snap_classes
+ 
+ 
+ def glyphs(lines):
+@@ -262,5 +262,25 @@ class TestTranslateConverter(unittest.TestCase):
+             )
+ 
+ 
++class TestWordChar(unittest.TestCase):
++    def test_latin_words_and_numbers_stay_together_but_cjk_does_not(self):
++        self.assertTrue(all(is_word_char(c) for c in "x86_64-v2.0"))
++        self.assertFalse(is_word_char(" "))
++        self.assertFalse(is_word_char("記"))
++
++
++class TestPageParagraphs(unittest.TestCase):
++    def test_formulas_are_expanded_and_formula_only_paragraphs_skipped(self):
++        box = lambda *v: Mock(x0=v[0], y0=v[1], x1=v[2], y1=v[3])
++        char = lambda text: Mock(get_text=Mock(return_value=text))
++        result = page_paragraphs(
++            ["Energy {v0} holds", "{v1}", "  "],
++            ["能量 { v0 } 成立", "{v1}", "  "],
++            [box(1, 2, 3, 4), box(5, 6, 7, 8), box(0, 0, 0, 0)],
++            [[char("E"), char("=mc")], [char("x")]],
++        )
++        self.assertEqual(result, [{"src": "Energy E=mc holds", "dst": "能量 E=mc 成立", "box": [1, 2, 3, 4]}])
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/test_terms.py b/test/test_terms.py
+new file mode 100644
+index 00000000..8e3eb419
+--- /dev/null
++++ b/test/test_terms.py
+@@ -0,0 +1,31 @@
++import unittest
++
++from pdf2zh import terms
++
++
++class TestTerms(unittest.TestCase):
++    def tearDown(self):
++        terms.set_user_terms([])
++
++    def test_shapes_are_found_and_headings_and_numbers_are_not(self):
++        self.assertEqual(
++            terms.find_terms("We run PCIe GPUs and PowerShell on x86_64 with EDK2 at 0xA0 {v0} {v12}."),
++            ["PCIe", "GPUs", "PowerShell", "x86_64", "EDK2", "0xA0"],
++        )
++        self.assertEqual(terms.find_terms("INTRODUCTION"), [])
++        self.assertEqual(terms.find_terms("In 2023 we saw 10 results."), [])
++
++    def test_user_terms_keep_the_text_spelling_and_cover_shorter_matches(self):
++        terms.set_user_terms(["POST code", "race condition"])
++        self.assertEqual(terms.find_terms("A Race Condition delays the POST code."), ["Race Condition", "POST code"])
++
++    def test_instruction_is_empty_without_terms(self):
++        self.assertEqual(terms.terms_instruction("Plain words only."), "")
++        self.assertIn("BMC", terms.terms_instruction("The BMC resets."))
++
++    def test_term_file_ignores_comments_and_blank_lines(self):
++        self.assertEqual(terms.read_terms_file("# note\n\nPOST code\n  Redfish  \n"), ["POST code", "Redfish"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.56.0.windows.4
+
