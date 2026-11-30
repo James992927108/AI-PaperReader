@@ -108,31 +108,29 @@ E2E 涵蓋：開 PDF 後背景翻譯開始、原文｜譯文切換停在同一�
 
 背景翻譯的狀態會寫進 `data\MarginChat\logs\startup.log`：`page-translation-waiting`（為什麼沒有開始翻：`busy` 聊天回答中、`hidden` 視窗縮小、`starting` 翻譯程式啟動中、`stopped` 連續失敗已暫停）、`page-translation-worker-start`／`-ready`（啟動花了幾毫秒）、`-exit`、`-failed`。
 
-## 打包分享給同事
+## 發布與分享給同事
+
+每個元件（框架、Eatastar、Python 環境、Ollama、模型、版面模型與字型）都以 sha256 辨識，清單在 `config\manifest.json`。`scripts\setup.ps1` 依序：已安裝且相同 → 跳過；USB 的 `packages\` 有相同檔案 → 直接用；否則從網路下載（我們的 GitHub Release、Ollama 官方 Release、registry.ollama.ai、Hugging Face）並驗 hash。`data\` 與同事自己的 `config\terms.txt` 不會被動到（框架只帶 `terms.default.txt`）。
 
 ```powershell
-stop.cmd   # 先關閉 Eatastar 與 Ollama
-powershell -ExecutionPolicy Bypass -File scripts\pack-share.ps1        # 輸出到 downloads\share\
-powershell -ExecutionPolicy Bypass -File scripts\pack-share.ps1 -Zip   # 另外產生兩個 zip
+scripts\build-eatastar.ps1 -Bump minor -Note "…"; scripts\export-patches.ps1   # 照「改版與 tag」
+stop.cmd
+scripts\publish-release.ps1            # 準備 downloads\release\vX.Y.Z\ 與 config\manifest.json（要 commit）
+scripts\publish-release.ps1 -Upload    # 上傳到 GitHub Release（repo 要 public，同事才下載得到）
+scripts\pack-share.ps1                 # USB 第一次安裝：完整資料夾 downloads\share\AI-PaperReader-vX.Y.Z\（約 12.5 GB）
+scripts\pack-usb.ps1 -From 1.9.1       # USB 更新：只放有變動的元件（通常只有 framework＋eatastar，約 140 MB）
 ```
 
-產生 `downloads\share\AI-PaperReader-vX.Y.Z\`（約 12.6 GB，程式＋模型）。把整個資料夾複製到同事電腦的任何位置，執行裡面的 `start.cmd` 就能用。裡面是真正的檔案，不是 hard link，在這份資料夾裡執行不會動到本機開發用的檔案。只複製 `start.cmd` 出來執行時，它會提示要複製整個資料夾。
+| 同事的情況 | 怎麼做 |
+|---|---|
+| 第一次，USB | 把完整資料夾複製過去，執行 `start.cmd` |
+| 第一次，網路 | 下載 Release 裡的 `AI-PaperReader-vX.Y.Z.zip`（約 15 KB 的框架），執行 `setup.cmd` |
+| 更新，網路 | 程式裡「說明 → 檢查更新」，或執行 `update.cmd` |
+| 更新，USB | 把更新包的 `packages\` 放進他的資料夾，執行 `update.cmd` |
 
-寄送或放網路磁碟時用 `-Zip`（很多小檔案的資料夾在網路上複製很慢），同事解壓到同一個資料夾：
-
-| 檔案 | 內容 | 大小 |
-|---|---|---|
-| `AI-PaperReader-program-vX.Y.Z.zip` | Eatastar、Ollama、Python（含 pdf2zh）、設定與腳本 | 約 2.1 GB |
-| `AI-PaperReader-models-vX.Y.Z.zip` | Ollama 模型（更新程式時不用重新下載） | 約 9 GB |
-
-- 不含個人資料：`data`、`logs`、`papers`、`downloads`、`src`、`apps\eatastar-prev` 都不打包；打包完會掃描內容，出現作者帳號、公司或本機路徑字樣就停止。
-- 換路徑也能用：Python 是獨立的執行環境（不是 venv），設定都用相對路徑。
-- 術語表 `config\terms.txt` 一起打包，同事可以自己加詞（存檔後下一批翻譯就套用）。
-- 資料寫在解壓後的 `data\`：有 `config\portable.json` 時，Eatastar 自己把資料放到 `data\MarginChat`（用 `start.cmd` 或直接開 exe 都一樣）；`config\pdf2zh.json` 的 `home` 讓翻譯快取放到 `data\pdf2zh-home`。不需要 junction。資料夾外只會有 Ollama 金鑰（`%USERPROFILE%\.ollama`）與 `%TEMP%` 暫存檔。
-- 可攜版的 Ollama 用 **11435** 埠，不會沿用同事自己裝的 Ollama（11434，沒有這些模型）；預設的模型連線跟著 `config\ollama.json` 的 `host`。
-- 9B 模型不設 `num_gpu 99`，由 Ollama 依對方顯示卡自動分配。模型清單（manifest list）裡的每個子 manifest 都會一起處理。
-- 更新程式：同事先刪除 `apps\`，再解壓新的 program zip（避免舊版 Python 套件殘留）。
-
+- 沒變的元件沿用上一版的檔案與網址，不重複上傳；Ollama、模型、版面模型從官方來源下載，我們不轉發。
+- 打包會掃描個人資料；要擋的字樣在不進 git 的 `config\private-scan.txt`。
+- 自動測試（E2E）設 `MARGIN_EXIT_ON_ERROR`：主程序錯誤直接結束並把 stack 印到 stderr，不會跳出要人按的對話框。
 ## 版本控制（git）
 
 本資料夾本身是一個 git repo，只追蹤腳本、README、prompt 和 `patches\`；`apps\`、`models\`、`data\`、`papers\`、`src\` 等都在 `.gitignore`（不是太大、可重建，就是含個人或 NDA 資料）。

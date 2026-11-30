@@ -1,0 +1,46 @@
+From 1f301980f41644644378348c0b623158096fa1b1 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Mon, 30 Nov 2026 17:58:45 +0800
+Subject: [PATCH] Automation: an uncaught main-process error exits with its
+ stack instead of a blocking dialog
+
+MARGIN_EXIT_ON_ERROR (set by the E2E harness) writes MAIN-PROCESS-ERROR and the stack to stderr
+and exits with 70, so a broken package fails the run instead of waiting for a click.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/main.cjs | 4 ++++
+ outputs/client/e2e/app.ts       | 5 ++++-
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/outputs/client/desktop/main.cjs b/outputs/client/desktop/main.cjs
+index 65ccad2..744594f 100644
+--- a/outputs/client/desktop/main.cjs
++++ b/outputs/client/desktop/main.cjs
+@@ -1,3 +1,7 @@
++// Under automation an uncaught main-process error (a module missing from the package, say) must
++// fail the run with its stack, not wait behind Electron's error dialog for someone to click OK.
++// Registered before any other require so it also covers failures while loading modules.
++if (process.env.MARGIN_EXIT_ON_ERROR) process.on('uncaughtException', error => { process.stderr.write(`MAIN-PROCESS-ERROR ${error?.stack || error}\n`); process.exit(70); });
+ const { app, BrowserWindow, Menu, dialog, session, shell, safeStorage, ipcMain } = require('electron');
+ const { join, resolve, dirname } = require('node:path');
+ const { startLocalOllama, findConfig, findPortableDataDir, loadConfig } = require('./local-ollama.cjs');
+diff --git a/outputs/client/e2e/app.ts b/outputs/client/e2e/app.ts
+index a479393..0116f7e 100644
+--- a/outputs/client/e2e/app.ts
++++ b/outputs/client/e2e/app.ts
+@@ -59,7 +59,10 @@ export async function launch(profile: string): Promise<Reader> {
+   // so the app has to find its own data folder (config/portable.json).
+   const env = process.env.PAPERREADER_PORTABLE ? { ...process.env } : { ...process.env, MARGIN_USER_DATA: profile, PDF2ZH_CACHE_DIR: translationCache };
+   delete (env as any)[process.env.PAPERREADER_PORTABLE ? 'MARGIN_USER_DATA' : ''];
+-  const app = await electron.launch({ executablePath: executable, env: env as Record<string, string> });
++  // A main-process crash exits with its stack in stderr (shown in the launch error) instead of
++  // leaving an error dialog open that blocks the run.
++  (env as any).MARGIN_EXIT_ON_ERROR = '1';
++  const app = await electron.launch({ executablePath: executable, env: env as Record<string, string>, timeout: 90_000 });
+   const page = await app.firstWindow();
+   // A fixed desktop size keeps the sidebar and toolbar layout the same on every machine.
+   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.setSize(1440, 960));
+-- 
+2.56.0.windows.4
+

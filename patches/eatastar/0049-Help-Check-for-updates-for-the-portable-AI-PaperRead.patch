@@ -1,0 +1,267 @@
+From 29ab4f7fea2cedd7c1ea1604c33d41c74e90b05d Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Mon, 30 Nov 2026 17:51:08 +0800
+Subject: [PATCH] Help > Check for updates for the portable AI-PaperReader
+ folder
+
+Reads installed.json and config/release.json, compares the latest GitHub release's manifest.json
+by sha256, and hands the install to the folder's update.cmd after quitting.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/app-update.cjs        | 74 +++++++++++++++++
+ outputs/client/desktop/main.cjs              | 29 +++++++
+ outputs/client/scripts/build-desktop.mjs     |  2 +-
+ outputs/client/tests/app-update.test.ts      | 84 ++++++++++++++++++++
+ outputs/client/tests/desktop-startup.test.ts |  1 +
+ 5 files changed, 189 insertions(+), 1 deletion(-)
+ create mode 100644 outputs/client/desktop/app-update.cjs
+ create mode 100644 outputs/client/tests/app-update.test.ts
+
+diff --git a/outputs/client/desktop/app-update.cjs b/outputs/client/desktop/app-update.cjs
+new file mode 100644
+index 0000000..838afc0
+--- /dev/null
++++ b/outputs/client/desktop/app-update.cjs
+@@ -0,0 +1,74 @@
++/**
++ * Help > Check for updates, for the portable AI-PaperReader folder (the parent project).
++ *
++ * The folder records what is installed (installed.json) and which GitHub repository it comes
++ * from (config/release.json). The latest release carries manifest.json; components whose
++ * sha256 differs are the update. Installing is left to the folder's update.cmd (setup.ps1),
++ * which waits for the app to quit, replaces only those components and starts the app again.
++ */
++const { readFile, writeFile, rename } = require('node:fs/promises');
++const { dirname, join } = require('node:path');
++const { spawn } = require('node:child_process');
++const { findConfig } = require('./local-ollama.cjs');
++
++/** The portable folder holding config/release.json, or null (development build, no update). */
++function findAppRoot(startDir) {
++  const config = findConfig(startDir, 4, 'release.json');
++  return config ? dirname(dirname(config)) : null;
++}
++
++function compareVersions(a, b) {
++  const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number);
++  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
++    const d = (pa[i] || 0) - (pb[i] || 0);
++    if (d) return Math.sign(d);
++  }
++  return 0;
++}
++
++/** Components of `manifest` that are not installed with the same sha256. */
++function changedComponents(manifest, installed) {
++  const have = installed?.components || {};
++  return manifest.components.filter(c => have[c.id]?.sha256 !== c.sha256).map(c => ({ id: c.id, version: c.version, size: c.size }));
++}
++
++function validManifest(value) {
++  return value?.schemaVersion === 1 && typeof value.version === 'string' && Array.isArray(value.components)
++    && value.components.every(c => c && typeof c.id === 'string' && /^[a-f0-9]{64}$/.test(c.sha256) && Number.isFinite(c.size));
++}
++
++async function readJson(path, fallback) {
++  try {
++    const text = await readFile(path, 'utf8');
++    // PowerShell 5.1 writes a byte order mark; JSON.parse rejects it.
++    return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
++  } catch { return fallback; }
++}
++
++async function checkForUpdate({ root, fetchImpl = fetch }) {
++  const release = await readJson(join(root, 'config', 'release.json'), null);
++  if (!release?.repo || !/^[\w.-]+\/[\w.-]+$/.test(release.repo)) throw new Error('config/release.json is missing the repository');
++  const installed = await readJson(join(root, 'installed.json'), {});
++  const response = await fetchImpl(`https://api.github.com/repos/${release.repo}/releases/latest`, { headers: { Accept: 'application/vnd.github+json' } });
++  if (!response.ok) throw new Error(`GitHub ${response.status}`);
++  const asset = (await response.json()).assets?.find(item => item.name === 'manifest.json');
++  if (!asset) throw new Error('The latest release has no manifest.json');
++  const manifestResponse = await fetchImpl(asset.browser_download_url);
++  if (!manifestResponse.ok) throw new Error(`manifest ${manifestResponse.status}`);
++  const manifest = await manifestResponse.json();
++  if (!validManifest(manifest)) throw new Error('manifest.json is not valid');
++  const current = installed.version || release.version;
++  const changes = compareVersions(manifest.version, current) >= 0 ? changedComponents(manifest, installed) : [];
++  return { current, latest: manifest.version, changes, bytes: changes.reduce((sum, c) => sum + c.size, 0), manifest };
++}
++
++/** Saves the new manifest for setup.ps1 and starts update.cmd in its own console window. */
++async function startUpdate({ root, manifest, spawnProcess = spawn }) {
++  const path = join(root, 'config', 'manifest.json');
++  await writeFile(path + '.tmp', JSON.stringify(manifest, null, 2), 'utf8');
++  await rename(path + '.tmp', path);
++  const child = spawnProcess('cmd.exe', ['/c', join(root, 'update.cmd')], { cwd: root, detached: true, stdio: 'ignore' });
++  child.unref?.();
++}
++
++module.exports = { findAppRoot, compareVersions, changedComponents, validManifest, checkForUpdate, startUpdate };
+diff --git a/outputs/client/desktop/main.cjs b/outputs/client/desktop/main.cjs
+index 7a3dc66..65ccad2 100644
+--- a/outputs/client/desktop/main.cjs
++++ b/outputs/client/desktop/main.cjs
+@@ -4,6 +4,7 @@ const { startLocalOllama, findConfig, findPortableDataDir, loadConfig } = requir
+ const { createPageTranslation, createWorkerProcess, loadPdf2zhConfig } = require('./page-translation.cjs');
+ const { createPageTranslationStore } = require('./page-translation-store.cjs');
+ const { createGpuLoad } = require('./gpu-load.cjs');
++const { findAppRoot, checkForUpdate, startUpdate } = require('./app-update.cjs');
+ const { randomBytes } = require('node:crypto');
+ const { once } = require('node:events');
+ const { mkdir, readFile, writeFile } = require('node:fs/promises');
+@@ -83,8 +84,36 @@ function refreshMenu() {
+     { label: 'AI-Embedded Paper PDF Reader', submenu: [{ label: local('退出', 'Quit'), role: 'quit' }] },
+     { label: local('编辑', 'Edit'), submenu: editMenu() },
+     { label: local('视图', 'View'), submenu: [{ label: local('重新加载', 'Reload'), role: 'reload' }, { label: local('放大', 'Zoom in'), role: 'zoomIn' }, { label: local('缩小', 'Zoom out'), role: 'zoomOut' }, { label: local('实际大小', 'Actual size'), role: 'resetZoom' }, { label: local('全屏', 'Full screen'), role: 'togglefullscreen' }] },
++    { label: updateText('說明', '帮助', 'Help'), submenu: [{ label: updateText('檢查更新…', '检查更新…', 'Check for updates…'), click: () => void checkUpdatesFromMenu() }] },
+   ]));
+ }
++const updateText = (tw, cn, en) => interfaceLocale === 'zh-TW' ? tw : interfaceLocale === 'zh-CN' ? cn : en;
++let checkingUpdate = false;
++async function checkUpdatesFromMenu() {
++  if (checkingUpdate) return;
++  const box = options => dialog.showMessageBox(window && !window.isDestroyed() ? window : undefined, { noLink: true, ...options });
++  const root = findAppRoot(dirname(process.execPath));
++  if (!root) return box({ type: 'info', message: updateText('這個版本不支援自動更新', '这个版本不支持自动更新', 'This copy cannot update itself'), detail: updateText('只有用 setup.cmd 或打包資料夾安裝的 AI-PaperReader 能檢查更新。', '只有用 setup.cmd 或打包文件夹安装的 AI-PaperReader 能检查更新。', 'Only an AI-PaperReader folder installed with setup.cmd or from a package can check for updates.') });
++  checkingUpdate = true;
++  try {
++    const result = await checkForUpdate({ root });
++    startupLog.write('update-check', { current: result.current, latest: result.latest, changes: result.changes.length });
++    if (!result.changes.length) return await box({ type: 'info', message: updateText(`已是最新版本（v${result.current}）`, `已是最新版本（v${result.current}）`, `You have the latest version (v${result.current})`) });
++    const size = result.bytes >= 1024 ** 3 ? `${(result.bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(result.bytes / 1024 ** 2))} MB`;
++    const { response } = await box({
++      type: 'question', buttons: [updateText('立即更新', '立即更新', 'Update now'), updateText('稍後', '稍后', 'Later')], defaultId: 0, cancelId: 1,
++      message: updateText(`有新版本 v${result.latest}（目前 v${result.current}）`, `有新版本 v${result.latest}（当前 v${result.current}）`, `Version ${result.latest} is available (you have ${result.current})`),
++      detail: updateText(`要下載 ${size}：${result.changes.map(c => c.id).join('、')}。\n更新時 AI-PaperReader 會先關閉，完成後自動重新開啟；對話、批註與譯文不受影響。`, `要下载 ${size}：${result.changes.map(c => c.id).join('、')}。\n更新时 AI-PaperReader 会先关闭，完成后自动重新打开；对话、批注与译文不受影响。`, `Download ${size}: ${result.changes.map(c => c.id).join(', ')}.\nAI-PaperReader closes while it updates and opens again afterwards; chats, notes and translations are kept.`),
++    });
++    if (response !== 0) return;
++    await startUpdate({ root, manifest: result.manifest });
++    startupLog.write('update-start', { latest: result.latest });
++    app.quit();
++  } catch (error) {
++    startupLog.write('update-check-failed', { code: errorCode(error) });
++    await box({ type: 'warning', message: updateText('無法檢查更新', '无法检查更新', 'Could not check for updates'), detail: String(error?.message || error) });
++  } finally { checkingUpdate = false; }
++}
+ function editMenu() { return [{ label: local('撤销', 'Undo'), role: 'undo' }, { label: local('重做', 'Redo'), role: 'redo' }, { type: 'separator' }, { label: local('剪切', 'Cut'), role: 'cut' }, { label: local('复制', 'Copy'), role: 'copy' }, { label: local('粘贴', 'Paste'), role: 'paste' }, { label: local('全选', 'Select all'), role: 'selectAll' }]; }
+ const report = { app: 'MarginChat', packaged, started: false, rendererLoaded: false, rendererErrors: 0 };
+ 
+diff --git a/outputs/client/scripts/build-desktop.mjs b/outputs/client/scripts/build-desktop.mjs
+index d112c5e..facf620 100644
+--- a/outputs/client/scripts/build-desktop.mjs
++++ b/outputs/client/scripts/build-desktop.mjs
+@@ -47,7 +47,7 @@ await copyFile(resolve(root, 'desktop/profile-store.cjs'), resolve(stage, 'profi
+ await copyFile(resolve(root, 'desktop/model-network.cjs'), resolve(stage, 'model-network.cjs'));
+ await copyFile(resolve(root, 'desktop/request-log.cjs'), resolve(stage, 'request-log.cjs'));
+ await copyFile(resolve(root, 'desktop/local-ollama.cjs'), resolve(stage, 'local-ollama.cjs'));
+-for (const name of ['preload.cjs', 'desktop-bridge.cjs', 'page-translation.cjs', 'page-translation-store.cjs', 'page-translation-schedule.cjs', 'gpu-load.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs']) await copyFile(resolve(root, 'desktop', name), resolve(stage, name));
++for (const name of ['preload.cjs', 'desktop-bridge.cjs', 'page-translation.cjs', 'page-translation-store.cjs', 'page-translation-schedule.cjs', 'gpu-load.cjs', 'app-update.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs']) await copyFile(resolve(root, 'desktop', name), resolve(stage, name));
+ await copyFile(resolve(root, 'desktop/icon.png'), resolve(stage, 'icon.png'));
+ // Include actual installed license texts, while keeping source, credentials,
+ // package-manager links and personal runtime data out of the desktop payload.
+diff --git a/outputs/client/tests/app-update.test.ts b/outputs/client/tests/app-update.test.ts
+new file mode 100644
+index 0000000..5f00415
+--- /dev/null
++++ b/outputs/client/tests/app-update.test.ts
+@@ -0,0 +1,84 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
++import { fileURLToPath } from 'node:url';
++import { join } from 'node:path';
++import { createRequire } from 'node:module';
++
++const require = createRequire(import.meta.url);
++const { findAppRoot, compareVersions, checkForUpdate, startUpdate } = require('../desktop/app-update.cjs');
++
++const sha = (c: string) => c.repeat(64);
++const manifest = (version: string, components: Array<[string, string, number]>) => ({ schemaVersion: 1, version, components: components.map(([id, h, size]) => ({ id, version: '1', sha256: sha(h), size })) });
++
++function folder() {
++  const base = fileURLToPath(new URL('../../../work/app-update-tests/', import.meta.url));
++  mkdirSync(base, { recursive: true });
++  const root = mkdtempSync(join(base, 'app-'));
++  mkdirSync(join(root, 'config'));
++  mkdirSync(join(root, 'apps', 'eatastar'), { recursive: true });
++  // PowerShell 5.1 writes release.json with a byte order mark.
++  writeFileSync(join(root, 'config', 'release.json'), String.fromCharCode(0xfeff) + JSON.stringify({ version: '1.8.0', repo: 'owner/AI-PaperReader' }));
++  writeFileSync(join(root, 'installed.json'), JSON.stringify({ version: '1.8.0', components: { eatastar: { sha256: sha('a') }, ollama: { sha256: sha('b') } } }));
++  return { root, close: () => rmSync(root, { recursive: true, force: true }) };
++}
++function github(latest: object, status = 200) {
++  const calls: string[] = [];
++  const fetchImpl = async (url: string) => {
++    calls.push(url);
++    if (url.includes('/releases/latest')) return { ok: status === 200, status, json: async () => ({ assets: [{ name: 'manifest.json', browser_download_url: 'https://example/manifest.json' }] }) };
++    return { ok: true, status: 200, json: async () => latest };
++  };
++  return { fetchImpl, calls };
++}
++
++test('the app folder is found from the exe inside apps/eatastar; a development build has none', () => {
++  const dir = folder();
++  try {
++    assert.equal(findAppRoot(join(dir.root, 'apps', 'eatastar')), dir.root);
++    rmSync(join(dir.root, 'config', 'release.json'));
++    assert.equal(findAppRoot(join(dir.root, 'apps', 'eatastar')), null);
++  } finally { dir.close(); }
++});
++
++test('only components whose sha256 changed are offered, with their total size', async () => {
++  const dir = folder();
++  try {
++    const { fetchImpl, calls } = github(manifest('1.9.0', [['eatastar', 'c', 140], ['ollama', 'b', 1600], ['framework', 'd', 1]]));
++    const result = await checkForUpdate({ root: dir.root, fetchImpl });
++    assert.equal(calls[0], 'https://api.github.com/repos/owner/AI-PaperReader/releases/latest');
++    assert.deepEqual(result.changes.map((c: any) => c.id), ['eatastar', 'framework']);
++    assert.equal(result.bytes, 141);
++    assert.equal(result.latest, '1.9.0');
++    assert.equal(result.current, '1.8.0');
++  } finally { dir.close(); }
++});
++
++test('an older or identical release offers nothing; GitHub errors and bad manifests are reported', async () => {
++  const dir = folder();
++  try {
++    assert.equal((await checkForUpdate({ root: dir.root, fetchImpl: github(manifest('1.7.0', [['eatastar', 'f', 1]])).fetchImpl })).changes.length, 0);
++    assert.equal((await checkForUpdate({ root: dir.root, fetchImpl: github(manifest('1.8.0', [['eatastar', 'a', 1], ['ollama', 'b', 1]])).fetchImpl })).changes.length, 0);
++    await assert.rejects(checkForUpdate({ root: dir.root, fetchImpl: github({}, 404).fetchImpl }), /GitHub 404/);
++    await assert.rejects(checkForUpdate({ root: dir.root, fetchImpl: github({ schemaVersion: 1, version: '2.0.0', components: [{ id: 'x', sha256: 'nope', size: 1 }] }).fetchImpl }), /not valid/);
++  } finally { dir.close(); }
++});
++
++test('starting an update saves the manifest for setup.ps1 and runs update.cmd detached', async () => {
++  const dir = folder();
++  try {
++    const spawned: any[] = [];
++    const m = manifest('1.9.0', [['eatastar', 'c', 1]]);
++    await startUpdate({ root: dir.root, manifest: m, spawnProcess: (...args: any[]) => { spawned.push(args); return { unref() {} }; } });
++    assert.deepEqual(JSON.parse(readFileSync(join(dir.root, 'config', 'manifest.json'), 'utf8')), m);
++    assert.equal(spawned[0][0], 'cmd.exe');
++    assert.equal(spawned[0][1][1], join(dir.root, 'update.cmd'));
++    assert.equal(spawned[0][2].detached, true);
++  } finally { dir.close(); }
++});
++
++test('versions compare numerically', () => {
++  assert.equal(compareVersions('1.10.0', '1.9.3'), 1);
++  assert.equal(compareVersions('1.8.0', '1.8'), 0);
++  assert.equal(compareVersions('1.7.9', '1.8.0'), -1);
++});
+diff --git a/outputs/client/tests/desktop-startup.test.ts b/outputs/client/tests/desktop-startup.test.ts
+index c91da03..040d2c2 100644
+--- a/outputs/client/tests/desktop-startup.test.ts
++++ b/outputs/client/tests/desktop-startup.test.ts
+@@ -160,6 +160,7 @@ function mainHarness(options: HarnessOptions = {}) {
+       if (id === './page-translation.cjs') return { loadPdf2zhConfig: () => null, createPageTranslation() { throw new Error('not configured'); }, createWorkerProcess() { throw new Error('not configured'); } };
+       if (id === './page-translation-store.cjs') return { createPageTranslationStore() { throw new Error('not configured'); } };
+       if (id === './gpu-load.cjs') return { createGpuLoad: () => async () => null };
++    if (id === './app-update.cjs') return { findAppRoot: () => null, checkForUpdate: async () => ({}), startUpdate: async () => {} };
+       if (id === './backup-store.cjs') return { createBackupStore: () => ({ list: async () => [], read: async () => '', write: async () => ({}) }) };
+       if (id === './desktop-bridge.cjs') return require('../desktop/desktop-bridge.cjs');
+       if (id === './package.json') return { buildId: 'test-build' };
+-- 
+2.56.0.windows.4
+

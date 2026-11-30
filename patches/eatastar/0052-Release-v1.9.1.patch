@@ -1,0 +1,34 @@
+From b55c6dc8fe06e2852047a0e14cbe8d8fb745a537 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Mon, 30 Nov 2026 17:56:03 +0800
+Subject: [PATCH] Release v1.9.1
+
+---
+ outputs/client/package.json | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/outputs/client/package.json b/outputs/client/package.json
+index 7335605..93f39a0 100644
+--- a/outputs/client/package.json
++++ b/outputs/client/package.json
+@@ -1,8 +1,8 @@
+ {
+   "name": "ai-embedded-paper-pdf-reader-client",
+-  "version": "1.9.0",
++  "version": "1.9.1",
+   "upstreamVersion": "0.1.45",
+-  "buildId": "20261130.16",
++  "buildId": "20261130.17",
+   "private": true,
+   "license": "MIT",
+   "type": "module",
+@@ -47,5 +47,5 @@
+     "typescript": "7.0.2",
+     "vite": "8.3.4"
+   },
+-  "buildTime": "2026-11-30T09:51:09.210Z"
++  "buildTime": "2026-11-30T09:54:42.453Z"
+ }
+-- 
+2.56.0.windows.4
+

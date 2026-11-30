@@ -23,3 +23,5 @@ __pycache__/
 
 # Author names for the pack-share scan; publishing them would defeat its purpose.
 config/private-scan.txt
+# The user's own term list; the shipped one is terms.default.txt.
+config/terms.txt

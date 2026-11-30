@@ -1,0 +1,58 @@
+From e3691eaaa2d7dbc2e5f614572a359430a10e107e Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <james992927108@gmail.com>
+Date: Mon, 30 Nov 2026 17:54:41 +0800
+Subject: [PATCH] Desktop package includes app-update.cjs; a test checks every
+ module main.cjs requires is packaged
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/scripts/build-desktop.mjs     |  2 +-
+ outputs/client/tests/desktop-package.test.ts | 22 ++++++++++++++++++++
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+ create mode 100644 outputs/client/tests/desktop-package.test.ts
+
+diff --git a/outputs/client/scripts/build-desktop.mjs b/outputs/client/scripts/build-desktop.mjs
+index facf620..51ea605 100644
+--- a/outputs/client/scripts/build-desktop.mjs
++++ b/outputs/client/scripts/build-desktop.mjs
+@@ -133,7 +133,7 @@ async function packageWindows() {
+       directories: { app: stage, output },
+       electronVersion,
+       electronDist: dirname(require('electron')),
+-      files: ['main.cjs', 'startup.cjs', 'profile-store.cjs', 'model-network.cjs', 'request-log.cjs', 'local-ollama.cjs', 'page-translation.cjs', 'page-translation-store.cjs', 'page-translation-schedule.cjs', 'gpu-load.cjs', 'preload.cjs', 'desktop-bridge.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs', 'server.cjs', 'icon.png', 'licenses/**/*', 'dist/**/*', 'package.json'],
++      files: ['main.cjs', 'startup.cjs', 'profile-store.cjs', 'model-network.cjs', 'request-log.cjs', 'local-ollama.cjs', 'page-translation.cjs', 'page-translation-store.cjs', 'page-translation-schedule.cjs', 'gpu-load.cjs', 'app-update.cjs', 'preload.cjs', 'desktop-bridge.cjs', 'backup-store.cjs', 'backup-stream.cjs', 'backup-files.cjs', 'backup-legacy.cjs', 'server.cjs', 'icon.png', 'licenses/**/*', 'dist/**/*', 'package.json'],
+       extraFiles: [
+         { from: resolve(root, '../../LICENSE'), to: 'LICENSE' },
+         { from: resolve(stage, 'THIRD-PARTY-NOTICES.txt'), to: 'THIRD-PARTY-NOTICES.txt' },
+diff --git a/outputs/client/tests/desktop-package.test.ts b/outputs/client/tests/desktop-package.test.ts
+new file mode 100644
+index 0000000..f4eb065
+--- /dev/null
++++ b/outputs/client/tests/desktop-package.test.ts
+@@ -0,0 +1,22 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++
++// The desktop package copies main.cjs's modules one by one and lists them again for
++// electron-builder; a module missing from either list only fails when the packaged app starts.
++test('every desktop module that main.cjs requires is copied and packaged', () => {
++  const desktop = (name: string) => readFileSync(new URL(`../desktop/${name}`, import.meta.url), 'utf8');
++  const build = readFileSync(new URL('../scripts/build-desktop.mjs', import.meta.url), 'utf8');
++  const files = build.slice(build.indexOf('files: ['), build.indexOf(']', build.indexOf('files: [')));
++  // server.cjs is bundled from server/app.mjs during the build, not copied from desktop/.
++  const seen = new Set<string>(), queue = ['main.cjs'];
++  while (queue.length) {
++    const name = queue.pop()!;
++    for (const [, dep] of desktop(name).matchAll(/require\('\.\/([\w.-]+\.cjs)'\)/g)) if (dep !== 'server.cjs' && !seen.has(dep)) { seen.add(dep); queue.push(dep); }
++  }
++  assert.ok(seen.has('app-update.cjs'));
++  for (const name of seen) {
++    assert.ok(build.includes(`'${name}'`) || build.includes(`desktop/${name}`), `${name} is not copied by build-desktop.mjs`);
++    assert.ok(files.includes(`'${name}'`), `${name} is not in electron-builder files`);
++  }
++});
+\ No newline at end of file
+-- 
+2.56.0.windows.4
+

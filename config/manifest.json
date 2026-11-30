@@ -1,0 +1,120 @@
+{
+    "schemaVersion":  1,
+    "version":  "1.9.2",
+    "repo":  "James992927108/AI-PaperReader",
+    "components":  [
+                       {
+                           "id":  "framework",
+                           "version":  "1.9.2",
+                           "file":  "AI-PaperReader-v1.9.2.zip",
+                           "kind":  "overlay",
+                           "target":  ".",
+                           "strip":  "AI-PaperReader",
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.2/AI-PaperReader-v1.9.2.zip",
+                           "size":  13863,
+                           "sha256":  "c39cd53473501c8f7c0b30087c82868d0939c74cac4c37136e907a7b95509975"
+                       },
+                       {
+                           "id":  "eatastar",
+                           "version":  "1.9.2",
+                           "file":  "eatastar-1.9.2-win-x64.zip",
+                           "kind":  "zip",
+                           "target":  "apps/eatastar",
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.2/eatastar-1.9.2-win-x64.zip",
+                           "size":  146241210,
+                           "sha256":  "1f7cbee463b0c5428f1b5aac6ba84fc9508f3b88df6723fc75ece314ada67cb2"
+                       },
+                       {
+                           "id":  "python",
+                           "version":  "3.12.16-f1199bd4a203",
+                           "file":  "python-3.12.16-f1199bd4a203-win-x64.zip",
+                           "kind":  "zip",
+                           "target":  "apps/python",
+                           "strip":  "python",
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.8.0/python-3.12.16-f1199bd4a203-win-x64.zip",
+                           "size":  284507678,
+                           "sha256":  "7b3308cc8cfb56fe009ba012185edee44e33a9b7e6e96c4ec6e85c41c220edf5"
+                       },
+                       {
+                           "id":  "ollama",
+                           "version":  "0.40.18",
+                           "file":  "ollama-windows-amd64-0.40.18.zip",
+                           "kind":  "zip",
+                           "target":  "apps/ollama",
+                           "url":  "https://github.com/ollama/ollama/releases/download/v0.40.18/ollama-windows-amd64.zip",
+                           "size":  1717307988,
+                           "sha256":  "ca97292ac1e9acc77fcf473bb2741fa6acd12e3798f261b419680068b7cc4c16"
+                       },
+                       {
+                           "id":  "model-config",
+                           "version":  "f930adb7fd46",
+                           "file":  "model-config-f930adb7fd46.zip",
+                           "kind":  "overlay",
+                           "target":  ".",
+                           "strip":  "model-config-small",
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.8.0/model-config-f930adb7fd46.zip",
+                           "size":  17817,
+                           "sha256":  "9fddb32f1332321f519e4c2f36013d3bcf1d6af4693fb653f7ccf6741627fc0c"
+                       },
+                       {
+                           "id":  "model-02d45dc1cf45",
+                           "version":  "02d45dc1cf45",
+                           "file":  "sha256-02d45dc1cf451ba2475ac33b301c2dd8f985abe4c182ce04a1f2f5bf0260278d",
+                           "kind":  "file",
+                           "target":  "models/ollama/blobs/sha256-02d45dc1cf451ba2475ac33b301c2dd8f985abe4c182ce04a1f2f5bf0260278d",
+                           "url":  "https://registry.ollama.ai/v2/library/qwen3.5/blobs/sha256:02d45dc1cf451ba2475ac33b301c2dd8f985abe4c182ce04a1f2f5bf0260278d",
+                           "size":  5629109120,
+                           "sha256":  "02d45dc1cf451ba2475ac33b301c2dd8f985abe4c182ce04a1f2f5bf0260278d"
+                       },
+                       {
+                           "id":  "model-a9d0a3e1d8c9",
+                           "version":  "a9d0a3e1d8c9",
+                           "file":  "sha256-a9d0a3e1d8c91732a3812becd31f8d4a8ff57414903f226306069f0437e2ac50",
+                           "kind":  "file",
+                           "target":  "models/ollama/blobs/sha256-a9d0a3e1d8c91732a3812becd31f8d4a8ff57414903f226306069f0437e2ac50",
+                           "url":  "https://registry.ollama.ai/v2/library/qwen3.5/blobs/sha256:a9d0a3e1d8c91732a3812becd31f8d4a8ff57414903f226306069f0437e2ac50",
+                           "size":  2648593216,
+                           "sha256":  "a9d0a3e1d8c91732a3812becd31f8d4a8ff57414903f226306069f0437e2ac50"
+                       },
+                       {
+                           "id":  "model-e56a899b1540",
+                           "version":  "e56a899b1540",
+                           "file":  "sha256-e56a899b1540860385465756dd308c84417410b94dbc1c380adffd20a921ca60",
+                           "kind":  "file",
+                           "target":  "models/ollama/blobs/sha256-e56a899b1540860385465756dd308c84417410b94dbc1c380adffd20a921ca60",
+                           "url":  "https://registry.ollama.ai/v2/library/qwen3.5/blobs/sha256:e56a899b1540860385465756dd308c84417410b94dbc1c380adffd20a921ca60",
+                           "size":  675569120,
+                           "sha256":  "e56a899b1540860385465756dd308c84417410b94dbc1c380adffd20a921ca60"
+                       },
+                       {
+                           "id":  "model-f836f08f9211",
+                           "version":  "f836f08f9211",
+                           "file":  "sha256-f836f08f921193f4d6b6a6952dba0a6fb116759d26a757bcb395d570d73976ca",
+                           "kind":  "file",
+                           "target":  "models/ollama/blobs/sha256-f836f08f921193f4d6b6a6952dba0a6fb116759d26a757bcb395d570d73976ca",
+                           "url":  "https://registry.ollama.ai/v2/library/qwen3.5/blobs/sha256:f836f08f921193f4d6b6a6952dba0a6fb116759d26a757bcb395d570d73976ca",
+                           "size":  921704832,
+                           "sha256":  "f836f08f921193f4d6b6a6952dba0a6fb116759d26a757bcb395d570d73976ca"
+                       },
+                       {
+                           "id":  "layout-model",
+                           "version":  "docstructbench-1024",
+                           "file":  "doclayout_yolo_docstructbench_imgsz1024.onnx",
+                           "kind":  "file",
+                           "target":  "data/pdf2zh-home/.cache/babeldoc/models/doclayout_yolo_docstructbench_imgsz1024.onnx",
+                           "url":  "https://huggingface.co/wybxc/DocLayout-YOLO-DocStructBench-onnx/resolve/main/doclayout_yolo_docstructbench_imgsz1024.onnx?download=true",
+                           "size":  75324598,
+                           "sha256":  "fece9af02f618b603ff7921ccec6861d13e7e1f9830e091dfb7e8ad9311e5b21"
+                       },
+                       {
+                           "id":  "font-tw",
+                           "version":  "SourceHanSerifTW",
+                           "file":  "SourceHanSerifTW-Regular.ttf",
+                           "kind":  "file",
+                           "target":  "data/pdf2zh-home/.cache/babeldoc/fonts/SourceHanSerifTW-Regular.ttf",
+                           "url":  "https://huggingface.co/datasets/awwaawwa/BabelDOC-Assets/resolve/main/fonts/SourceHanSerifTW-Regular.ttf?download=true",
+                           "size":  9486772,
+                           "sha256":  "53b849ebd349db18bf574e3cbb1307c903cc036b98ff009e3f445632b7e09a7f"
+                       }
+                   ]
+}

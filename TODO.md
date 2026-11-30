@@ -6,6 +6,14 @@
 
 - [ ] **背景翻譯偶爾沒有啟動**：搬移後的前兩次啟動，worker 完全沒被開起來，之後無法重現（11/30 的 `startup.log` 每次都正常啟動）。v1.8.0 補上原本看不到的路徑：開啟文件失敗或被拒（`page-translation-open-failed`／`-open-rejected`，例如 PDF 超過 150 MB）、文件沒開成功就換頁（`-unknown-document`）、這份文件是否開背景翻譯（`page-translation-open`、`-mode`；判斷為非英文的文件不會自動翻）。加上原有的 `page-translation-waiting`（`busy`／`hidden`／`starting`／`stopped`／`gpu`），再發生時看 `data\MarginChat\logs\startup.log` 就知道停在哪一步
 
+## 已完成（v1.9.x）
+
+- [x] **元件化安裝與更新**：`setup.ps1`（sha256 辨識；已安裝跳過 → USB `packages\` → 網路下載，可續傳、驗 hash、失敗保留舊版）、`setup.cmd`／`update.cmd`、`publish-release.ps1`、`pack-share.ps1`（用 setup.ps1 組完整資料夾）、`pack-usb.ps1`（只放有變動的元件）
+- [x] **說明 → 檢查更新**：比對最新 Release 的 manifest，只列有變動的元件與大小，按「立即更新」交給 `update.cmd` — `desktop/app-update.cjs`
+- [x] **v1.9.1**：v1.9.0 的程式包漏了 `app-update.cjs`（啟動就出錯）；加測試檢查 `main.cjs` 用到的每個模組都有打包
+- [x] **v1.9.2**：自動測試時主程序錯誤直接結束並印出原因（`MARGIN_EXIT_ON_ERROR`），不再卡在對話框
+- 驗證：client 單元 496/496；USB 從 v1.8.0 更新到 v1.9.0、再到 v1.9.1（只換 framework＋eatastar，terms.txt 與 data 保留）；pack-share 從零組出 v1.9.2，E2E 11/11
+- [ ] **尚未上傳 Release、repo 仍是 private**：`publish-release.ps1 -Upload` 與改 public 等使用者確認；「說明 → 檢查更新」在那之前會顯示「無法檢查更新（GitHub 404）」
 ## 已完成（v1.8.0）
 
 - [x] **Ctrl+F 搜尋全文**：開啟「文件導覽」的搜尋分頁並把游標放進搜尋框；有選取文字時直接帶入（電子書章節內也可以）。只搜原文，不搜譯文 — `useFindShortcut.ts`、`ReaderNavigation` 的 `findRequest`
