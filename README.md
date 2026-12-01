@@ -4,6 +4,19 @@
 
 使用：執行 `start.cmd`（用完 `stop.cmd` 釋放 VRAM）。整份 PDF 翻譯：把 PDF 拖到 `translate.cmd`。
 
+## 給同事：安裝與更新
+
+需要 Windows 10／11 和 NVIDIA 顯示卡，不需要系統管理員權限。資料夾放哪裡都可以（例如 `D:\AI-PaperReader`），路徑有空白或中文也沒關係。
+
+| 情況 | 給他們什麼（在我的 `downloads\share\`） | 他們怎麼做 |
+|---|---|---|
+| 第一次安裝，用 USB | 整個 `AI-PaperReader-v<版本>` 資料夾（約 12.5 GB，`pack-share.ps1` 產生） | 複製到自己電腦，執行裡面的 `setup.cmd`：元件都已在資料夾裡，只確認不下載，幾秒後自動開啟；之後用 `start.cmd` |
+| 第一次安裝，用網路 | [最新 Release](https://github.com/James992927108/AI-PaperReader/releases/latest) 的 `AI-PaperReader-v<版本>.zip`（14 KB） | 解壓，執行 `setup.cmd`，自動下載約 11 GB 後開啟 |
+| 更新，用網路 | 不用給 | 程式裡「說明 → 檢查更新」 |
+| 更新，用 USB | `AI-PaperReader-update-v<舊>-to-v<新>` 裡的 `packages` 資料夾（`pack-usb.ps1 -From <舊>` 產生，只含變動的元件） | 關閉程式 → 把 `packages` 複製到自己的 AI-PaperReader 資料夾（和 `start.cmd` 同一層）→ 執行 `update.cmd`，完成會自動開啟，之後可刪掉 `packages` |
+
+更新只換有變動的元件；對話、批註、譯文（`data\`）和自己加的術語（`config\terms.txt`）不會被動到。更新包裡也附了同樣步驟的 `說明.txt`。
+
 ## 組成
 
 | 元件 | 來源 | 位置 |

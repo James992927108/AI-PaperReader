@@ -60,6 +60,17 @@ function Get-ReusedUrl([string]$id, [string]$name) {
     if ((& curl.exe -s -o NUL -I -L -w '%{http_code}' $url) -eq '200') { return $url }
     "$base/$name"
 }
+function Get-UserGuide {
+    @(
+        'AI-PaperReader 使用說明'
+        ''
+        '開始：執行 start.cmd。第一次使用或搬過資料夾後，改執行 setup.cmd（會自動開啟）。'
+        '結束：執行 stop.cmd，釋放顯示卡記憶體。'
+        '更新：程式裡「說明 → 檢查更新」；拿到 USB 更新包時，照包裡的 說明.txt 做。'
+        '資料：data 資料夾是你的對話、批註與譯文，不要刪；保留英文的術語在 config\terms.txt。'
+        "說明與原始碼：https://github.com/$repo"
+    ) -join "`r`n"
+}
 function New-ComponentZip([string]$folder, [string]$name) {
     $zip = "$Packages\$name"
     Remove-Item $zip -ErrorAction SilentlyContinue
@@ -75,6 +86,9 @@ foreach ($f in 'pdf2zh-worker.py', 'prompt-zh-TW.txt', 'env.ps1', 'start.ps1', '
 foreach ($f in 'start.cmd', 'stop.cmd', 'setup.cmd', 'update.cmd') { Copy-Item "$Root\$f" "$fw\$f" }
 Copy-Item "$Root\config\terms.default.txt" "$fw\config\terms.default.txt"
 function Write-Utf8([string]$path, [string]$text) { [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding($false))) }
+# The only document colleagues get in their folder; README.md is for development.
+$guide = Get-UserGuide
+Write-Utf8 "$fw\使用說明.txt" $guide
 Write-Utf8 "$fw\config\ollama.json" (Get-PortableOllamaConfig (Get-Content "$Root\config\ollama.json" -Raw) | ConvertTo-Json -Depth 5)
 $pdf2zh = Get-Content "$Root\config\pdf2zh.json" -Raw | ConvertFrom-Json
 $pdf2zh.python = '../apps/python/python.exe'
@@ -190,7 +204,8 @@ if ($Upload) {
     $exists = $false
     try { gh release view "v$version" -R $repo *> $null; $exists = $LASTEXITCODE -eq 0 } catch { $exists = $false }
     $notesFile = "$Release\release-notes.md"
-    [IO.File]::WriteAllText($notesFile, $notes, (New-Object Text.UTF8Encoding($false)))
+    $install = "**第一次安裝**：只要下載 ``AI-PaperReader-v$version.zip``，解壓後執行 ``setup.cmd``，其他元件會自動下載（約 11 GB）。已安裝的人用程式裡「說明 → 檢查更新」。`n`n## 這一版`n"
+    [IO.File]::WriteAllText($notesFile, $install + $notes, (New-Object Text.UTF8Encoding($false)))
     if ($exists) { gh release upload "v$version" @assets -R $repo --clobber }
     else { gh release create "v$version" @assets -R $repo --title "AI-PaperReader v$version" --notes-file $notesFile --verify-tag }
     Remove-Item $notesFile
