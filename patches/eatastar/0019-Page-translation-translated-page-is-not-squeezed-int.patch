@@ -1,5 +1,5 @@
 From 27fd5b9bbcf9d76e108bf644f04755d29a5b7712 Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 11:20:17 +0800
 Subject: [PATCH] Page translation: translated page is not squeezed into the
  250px stage

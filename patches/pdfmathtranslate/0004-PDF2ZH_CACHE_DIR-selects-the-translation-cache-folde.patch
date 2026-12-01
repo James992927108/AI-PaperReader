@@ -1,5 +1,5 @@
 From d4a9bb302353ca646a2027ff5d4416c16921f2d9 Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 15:33:15 +0800
 Subject: [PATCH] PDF2ZH_CACHE_DIR selects the translation cache folder
 

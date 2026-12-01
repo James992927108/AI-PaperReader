@@ -1,5 +1,5 @@
 From 443abd864c9224fe334ecc56116ee5c3f1eb6f65 Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 15:28:16 +0800
 Subject: [PATCH] E2E: fixed window size, page-in-view check, open settings
  from the menu

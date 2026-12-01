@@ -1,5 +1,5 @@
 From cb507ebf72bf475f377b36acaa4b56f0ad98f8a0 Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 12:56:45 +0800
 Subject: [PATCH] Page translation: re-translate, chat first, GPU-idle reading
  ahead, progress, top-bar tools

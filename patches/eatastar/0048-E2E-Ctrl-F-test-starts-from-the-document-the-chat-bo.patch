@@ -1,5 +1,5 @@
 From a26fffef035d2bbd372db68e5ee5f664a3e4a832 Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 15:37:34 +0800
 Subject: [PATCH] E2E: Ctrl+F test starts from the document, the chat box is
  hidden in the reading layout

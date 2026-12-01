@@ -1,5 +1,5 @@
 From 927513b4784a6acc54dadcf272634b3c2d790944 Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 15:52:08 +0800
 Subject: [PATCH] E2E: portable mode for testing a packaged copy
 

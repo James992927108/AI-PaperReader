@@ -1,5 +1,5 @@
 From 1f301980f41644644378348c0b623158096fa1b1 Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 17:58:45 +0800
 Subject: [PATCH] Automation: an uncaught main-process error exits with its
  stack instead of a blocking dialog

@@ -1,5 +1,5 @@
 From 2cd1e0838c52cacf075e487d22c4313bae8038e9 Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 16:05:17 +0800
 Subject: [PATCH] E2E: translated page is shown; fresh data folder per test for
  portable copies

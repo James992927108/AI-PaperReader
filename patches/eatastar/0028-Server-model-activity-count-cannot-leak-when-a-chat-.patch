@@ -1,5 +1,5 @@
 From 819efe0f1901d952a4259327cba89579d98fca46 Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 15:19:02 +0800
 Subject: [PATCH] Server: model activity count cannot leak when a chat response
  fails to start

@@ -1,5 +1,5 @@
 From 4df016afac087a05e337221f16f0208e0793985d Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 17:15:16 +0800
 Subject: [PATCH] Disable reasoning for Ollama model aliases containing nothink
 

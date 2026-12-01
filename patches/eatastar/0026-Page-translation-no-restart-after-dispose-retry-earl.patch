@@ -1,5 +1,5 @@
 From 7e79c2dd7d7612235002b3208d9337f4fea4f71b Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 15:13:56 +0800
 Subject: [PATCH] Page translation: no restart after dispose, retry earlier
  failures, re-translate missing files, waiting log

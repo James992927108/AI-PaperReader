@@ -1,5 +1,5 @@
 From 20f3ea2379991fd85036ec412940f6ccd7ad5cdf Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 15:24:56 +0800
 Subject: [PATCH] Playwright E2E suite (pnpm e2e); optional worker home folder
  for a portable copy

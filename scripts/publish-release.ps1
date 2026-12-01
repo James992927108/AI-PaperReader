@@ -108,7 +108,9 @@ Add-Component @{ id = 'eatastar'; version = $version; kind = 'zip'; target = 'ap
 $pythonHome = Get-VenvPythonHome "$Root\apps\pdf2zh"
 $pyVersion = (& "$($pythonHome.FullName)\python.exe" -c "import platform;print(platform.python_version())").Trim()
 $freeze = (uv pip freeze -q --python "$Root\apps\pdf2zh\Scripts\python.exe") -join "`n"
-$pdf2zhRev = (git -C "$Root\src\pdfmathtranslate" rev-parse HEAD).Trim()
+# The source tree, not the commit: rewording or re-authoring commits must not force colleagues
+# to download the same Python environment again.
+$pdf2zhRev = (git -C "$Root\src\pdfmathtranslate" rev-parse 'HEAD^{tree}').Trim()
 $pyKey = "$pyVersion-" + (Get-TextHash "$freeze`n$pdf2zhRev")
 $pyFile = Find-Previous 'python' $pyKey
 $pyUrl = if ($pyFile) { $previous['python'].url } else { "$base/python-$pyKey-win-x64.zip" }

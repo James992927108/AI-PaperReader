@@ -1,5 +1,5 @@
 From 5c5d9b5c17b26a3a6cb0acb9d2e5d4b6d6d04aa1 Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 15:09:38 +0800
 Subject: [PATCH] Translate tables cell by cell, keep named terms, report
  paragraphs

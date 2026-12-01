@@ -1,5 +1,5 @@
 From 1d412ce9ae926dd11d3fe440c6efea6d95c7a6fa Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 09:29:57 +0800
 Subject: [PATCH] Resizable chat/document panes; exit dialog follows UI
  language (v1.1.2)

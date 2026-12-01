@@ -1,5 +1,5 @@
 From 2523c2215d745981a33313c9ea323e032e04ab7e Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 10:59:53 +0800
 Subject: [PATCH] Page translation: controller and pdf2zh worker process
 

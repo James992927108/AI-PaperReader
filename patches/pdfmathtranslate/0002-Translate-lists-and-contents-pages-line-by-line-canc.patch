@@ -1,5 +1,5 @@
 From 795c2f1e1271eeed2289469b51bb110256689723 Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 12:56:45 +0800
 Subject: [PATCH] Translate lists and contents pages line by line; cancel and
  report per paragraph

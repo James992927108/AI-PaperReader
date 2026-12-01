@@ -1,5 +1,5 @@
 From 1893f4ec2cd472eb694d04779d78ad45db97395c Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 15:43:30 +0800
 Subject: [PATCH] Desktop: default local connections follow
  config/ollama.json's host

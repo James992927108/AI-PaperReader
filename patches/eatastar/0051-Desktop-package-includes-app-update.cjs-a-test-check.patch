@@ -1,5 +1,5 @@
 From e3691eaaa2d7dbc2e5f614572a359430a10e107e Mon Sep 17 00:00:00 2001
-From: AnthonyTeng <james992927108@gmail.com>
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 17:54:41 +0800
 Subject: [PATCH] Desktop package includes app-update.cjs; a test checks every
  module main.cjs requires is packaged
