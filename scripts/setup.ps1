@@ -19,9 +19,13 @@ param(
     [switch]$Check,
     [switch]$KeepDownloads,
     [switch]$WaitForApp,
-    [switch]$Start
+    [switch]$Start,
+    [switch]$PauseOnError
 )
 $ErrorActionPreference = 'Stop'
+# Run in a window of its own (update.cmd, or Help > Check for updates): on failure the window
+# stays open until Enter, so the message can be read.
+trap { "失敗：$($_.Exception.Message)"; if ($PauseOnError) { Read-Host '按 Enter 關閉' | Out-Null }; exit 1 }
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
 $InstalledPath = Join-Path $Root 'installed.json'
@@ -62,9 +66,18 @@ function Get-Remote($component) {
     New-Item -ItemType Directory -Force $Cache | Out-Null
     $final = Join-Path $Cache $component.file
     $partial = "$final.part"
-    # -C - resumes an interrupted download; --fail keeps an HTML error page from being saved as the file.
-    & curl.exe -L --fail --retry 5 --retry-delay 3 -C - --progress-bar -o $partial $component.url
-    if ($LASTEXITCODE -ne 0) { throw "下載 $($component.id) 失敗（curl $LASTEXITCODE）：$($component.url)" }
+    # A complete .part left by an interrupted check is verified as is: resuming it would ask the
+    # server for bytes past the end, which fails every time.
+    if (-not ((Test-Path $partial) -and (Get-Item $partial).Length -eq [int64]$component.size)) {
+        # -C - resumes an interrupted download; --fail keeps an HTML error page from being saved as the file.
+        & curl.exe -L --fail --retry 5 --retry-delay 3 -C - --progress-bar -o $partial $component.url
+        if ($LASTEXITCODE -ne 0) {
+            # The server may refuse to resume (or the .part is bad): start over once.
+            Remove-Item $partial -Force -ErrorAction SilentlyContinue
+            & curl.exe -L --fail --retry 5 --retry-delay 3 --progress-bar -o $partial $component.url
+        }
+        if ($LASTEXITCODE -ne 0) { Remove-Item $partial -Force -ErrorAction SilentlyContinue; throw "下載 $($component.id) 失敗（curl $LASTEXITCODE）：$($component.url)" }
+    }
     if ((Get-Sha256 $partial) -ne $component.sha256) {
         Remove-Item $partial -Force
         throw "$($component.file) 的 sha256 不符，已刪除，請重新執行"
@@ -140,8 +153,10 @@ function Find-Manifest([string[]]$folders) {
     # A fresh framework download has no manifest yet: fetch the one of its own release.
     $release = Read-Json (Join-Path $Root 'config\release.json')
     New-Item -ItemType Directory -Force (Split-Path $ConfigManifest) | Out-Null
-    & curl.exe -L --fail --retry 5 -s -o $ConfigManifest "https://github.com/$($release.repo)/releases/download/v$($release.version)/manifest.json"
-    if ($LASTEXITCODE -ne 0) { Remove-Item $ConfigManifest -ErrorAction SilentlyContinue; throw "無法下載 v$($release.version) 的 manifest（curl $LASTEXITCODE）" }
+    # Downloaded beside and renamed, so an interrupted download never leaves half a manifest.
+    & curl.exe -L --fail --retry 5 -s -o "$ConfigManifest.tmp" "https://github.com/$($release.repo)/releases/download/v$($release.version)/manifest.json"
+    if ($LASTEXITCODE -ne 0) { Remove-Item "$ConfigManifest.tmp" -ErrorAction SilentlyContinue; throw "無法下載 v$($release.version) 的 manifest（curl $LASTEXITCODE）" }
+    Move-Item "$ConfigManifest.tmp" $ConfigManifest -Force
     $ConfigManifest
 }
 function Test-AppRunning { [bool](Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith((Join-Path $Root 'apps') + '\', [StringComparison]::OrdinalIgnoreCase) }) }
@@ -154,8 +169,22 @@ $folders = @($Source) + @((Join-Path $Root 'packages'), $Cache) | Where-Object {
 $Manifest = Find-Manifest $folders
 $plan = Read-Json $Manifest
 if ($plan.schemaVersion -ne 1) { throw "不認得的 manifest 版本：$($plan.schemaVersion)" }
+# A manifest can come from a USB stick: every field that becomes a path or a download must be plain.
+foreach ($c in $plan.components) {
+    $bad = @()
+    if ($c.id -notmatch '^[a-z0-9][a-z0-9.-]*$') { $bad += 'id' }
+    if ($c.file -notmatch '^[\w.+-]+$' -or $c.file -match '^\.+$') { $bad += 'file' }
+    if ($c.strip -and $c.strip -notmatch '^[\w.-]+$') { $bad += 'strip' }
+    if ($c.url -and $c.url -notmatch '^https://') { $bad += 'url' }
+    if ($c.sha256 -notmatch '^[a-f0-9]{64}$') { $bad += 'sha256' }
+    if ($c.kind -notin 'zip', 'tar.gz', 'file', 'overlay') { $bad += 'kind' }
+    if ($bad) { throw "manifest 的元件 $($c.id) 欄位不合法：$($bad -join ', ')" }
+}
 $installed = @{}
-if (Test-Path $InstalledPath) { (Read-Json $InstalledPath).components.PSObject.Properties | ForEach-Object { $installed[$_.Name] = $_.Value } }
+$installedVersion = $null
+# A damaged installed.json only means components are checked again, never a failed update.
+try { if (Test-Path $InstalledPath) { $saved = Read-Json $InstalledPath; $installedVersion = $saved.version; $saved.components.PSObject.Properties | ForEach-Object { $installed[$_.Name] = $_.Value } } }
+catch { "installed.json 讀不到，重新檢查每個元件。"; $installed = @{} }
 
 "AI-PaperReader v$($plan.version)：檢查 $($plan.components.Count) 個元件"
 $work = foreach ($component in $plan.components) {
@@ -194,7 +223,8 @@ foreach ($item in $todo) {
     Install-Component $component $file
     $installed[$component.id] = [pscustomobject]@{ version = $component.version; sha256 = $component.sha256 }
     # Written after every component, so an interrupted run resumes where it stopped.
-    Write-JsonAtomic $InstalledPath ([pscustomobject]@{ schemaVersion = 1; version = $plan.version; components = [pscustomobject]$installed })
+    # The version changes only once every component is in: an interrupted update still reports the old one.
+    Write-JsonAtomic $InstalledPath ([pscustomobject]@{ schemaVersion = 1; version = $installedVersion; components = [pscustomobject]$installed })
     if ($item.Action -eq 'download' -and -not $KeepDownloads) { Remove-Item $file -Force }
 }
 Write-JsonAtomic $InstalledPath ([pscustomobject]@{ schemaVersion = 1; version = $plan.version; components = [pscustomobject]$installed })

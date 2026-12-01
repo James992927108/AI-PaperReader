@@ -1,0 +1,55 @@
+From 7c24e0cf2816e8a79cde6dc5985cb21c309fce47 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 11:12:22 +0800
+Subject: [PATCH] Update window: start setup.ps1 in its own console that stays
+ open on errors
+
+Starting update.cmd through start ran it via another cmd /c, which drops the quotes around a
+folder named like AI-PaperReader (1) and failed; with stdio ignored the window also showed
+nothing and closed on errors. PowerShell is now started directly with -PauseOnError.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/desktop/app-update.cjs   | 9 ++++++++-
+ outputs/client/tests/app-update.test.ts | 5 ++++-
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/outputs/client/desktop/app-update.cjs b/outputs/client/desktop/app-update.cjs
+index 838afc0..8c8e9b3 100644
+--- a/outputs/client/desktop/app-update.cjs
++++ b/outputs/client/desktop/app-update.cjs
+@@ -67,7 +67,14 @@ async function startUpdate({ root, manifest, spawnProcess = spawn }) {
+   const path = join(root, 'config', 'manifest.json');
+   await writeFile(path + '.tmp', JSON.stringify(manifest, null, 2), 'utf8');
+   await rename(path + '.tmp', path);
+-  const child = spawnProcess('cmd.exe', ['/c', join(root, 'update.cmd')], { cwd: root, detached: true, stdio: 'ignore' });
++  // `start` gives the update a console window of its own: the person sees the progress, and an
++  // error waits there (-PauseOnError) instead of going to the NUL handles this process was given.
++  // PowerShell is started directly, not update.cmd: start runs a .cmd through another `cmd /c`,
++  // which drops the quotes around a folder such as "AI-PaperReader (1)" and fails. /s with the
++  // outer quotes keeps the command line intact.
++  const setup = join(root, 'scripts', 'setup.ps1');
++  const command = `"start "AI-PaperReader update" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${setup}" -WaitForApp -Start -PauseOnError"`;
++  const child = spawnProcess('cmd.exe', ['/d', '/s', '/c', command], { cwd: root, detached: true, stdio: 'ignore', windowsVerbatimArguments: true });
+   child.unref?.();
+ }
+ 
+diff --git a/outputs/client/tests/app-update.test.ts b/outputs/client/tests/app-update.test.ts
+index 5f00415..016334d 100644
+--- a/outputs/client/tests/app-update.test.ts
++++ b/outputs/client/tests/app-update.test.ts
+@@ -72,7 +72,10 @@ test('starting an update saves the manifest for setup.ps1 and runs update.cmd de
+     await startUpdate({ root: dir.root, manifest: m, spawnProcess: (...args: any[]) => { spawned.push(args); return { unref() {} }; } });
+     assert.deepEqual(JSON.parse(readFileSync(join(dir.root, 'config', 'manifest.json'), 'utf8')), m);
+     assert.equal(spawned[0][0], 'cmd.exe');
+-    assert.equal(spawned[0][1][1], join(dir.root, 'update.cmd'));
++    // A window of its own (start) running setup.ps1 directly, the whole command quoted for /s.
++    assert.deepEqual(spawned[0][1].slice(0, 3), ['/d', '/s', '/c']);
++    assert.equal(spawned[0][1][3], `"start "AI-PaperReader update" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${join(dir.root, 'scripts', 'setup.ps1')}" -WaitForApp -Start -PauseOnError"`);
++    assert.equal(spawned[0][2].windowsVerbatimArguments, true);
+     assert.equal(spawned[0][2].detached, true);
+   } finally { dir.close(); }
+ });
+-- 
+2.56.0.windows.4
+

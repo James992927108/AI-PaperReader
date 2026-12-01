@@ -1,28 +1,28 @@
 {
     "schemaVersion":  1,
-    "version":  "1.9.2",
+    "version":  "1.9.3",
     "repo":  "James992927108/AI-PaperReader",
     "components":  [
                        {
                            "id":  "framework",
-                           "version":  "1.9.2",
-                           "file":  "AI-PaperReader-v1.9.2.zip",
+                           "version":  "1.9.3",
+                           "file":  "AI-PaperReader-v1.9.3.zip",
                            "kind":  "overlay",
                            "target":  ".",
                            "strip":  "AI-PaperReader",
-                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.2/AI-PaperReader-v1.9.2.zip",
-                           "size":  13863,
-                           "sha256":  "dc8d9e1cec150250c1ecea24e9f0ecb05cf89f7ce308e76239b7f83abfddaf94"
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.3/AI-PaperReader-v1.9.3.zip",
+                           "size":  14752,
+                           "sha256":  "33970fd59876b1dead545307300278cc2e05adae7d89c57183f27296f39f53ea"
                        },
                        {
                            "id":  "eatastar",
-                           "version":  "1.9.2",
-                           "file":  "eatastar-1.9.2-win-x64.zip",
+                           "version":  "1.9.3",
+                           "file":  "eatastar-1.9.3-win-x64.zip",
                            "kind":  "zip",
                            "target":  "apps/eatastar",
-                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.2/eatastar-1.9.2-win-x64.zip",
-                           "size":  146241210,
-                           "sha256":  "1f7cbee463b0c5428f1b5aac6ba84fc9508f3b88df6723fc75ece314ada67cb2"
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.3/eatastar-1.9.3-win-x64.zip",
+                           "size":  146241569,
+                           "sha256":  "4f65d6cdad8de3b66e54c1ca7be597ccac770fd1f95068b884a10f1ccd6e543d"
                        },
                        {
                            "id":  "python",
@@ -31,7 +31,7 @@
                            "kind":  "zip",
                            "target":  "apps/python",
                            "strip":  "python",
-                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.2/python-3.12.16-7e54fd82bf34-win-x64.zip",
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.3/python-3.12.16-7e54fd82bf34-win-x64.zip",
                            "size":  284507678,
                            "sha256":  "7b3308cc8cfb56fe009ba012185edee44e33a9b7e6e96c4ec6e85c41c220edf5"
                        },
@@ -52,7 +52,7 @@
                            "kind":  "overlay",
                            "target":  ".",
                            "strip":  "model-config-small",
-                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.8.0/model-config-f930adb7fd46.zip",
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.3/model-config-f930adb7fd46.zip",
                            "size":  17817,
                            "sha256":  "9fddb32f1332321f519e4c2f36013d3bcf1d6af4693fb653f7ccf6741627fc0c"
                        },

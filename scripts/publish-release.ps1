@@ -53,6 +53,13 @@ function Find-Previous([string]$id, [string]$key) {
     if ($file -and (Get-Sha256 $file.FullName) -eq $old.sha256) { return $file.FullName }
     $null
 }
+# The previous URL is kept only if colleagues can download it; a release that was never uploaded
+# (the first public one, or one prepared but not published) gets its file uploaded with this one.
+function Get-ReusedUrl([string]$id, [string]$name) {
+    $url = $previous[$id].url
+    if ((& curl.exe -s -o NUL -I -L -w '%{http_code}' $url) -eq '200') { return $url }
+    "$base/$name"
+}
 function New-ComponentZip([string]$folder, [string]$name) {
     $zip = "$Packages\$name"
     Remove-Item $zip -ErrorAction SilentlyContinue
@@ -113,7 +120,7 @@ $freeze = (uv pip freeze -q --python "$Root\apps\pdf2zh\Scripts\python.exe") -jo
 $pdf2zhRev = (git -C "$Root\src\pdfmathtranslate" rev-parse 'HEAD^{tree}').Trim()
 $pyKey = "$pyVersion-" + (Get-TextHash "$freeze`n$pdf2zhRev")
 $pyFile = Find-Previous 'python' $pyKey
-$pyUrl = if ($pyFile) { $previous['python'].url } else { "$base/python-$pyKey-win-x64.zip" }
+$pyUrl = if ($pyFile) { Get-ReusedUrl 'python' (Split-Path $pyFile -Leaf) } else { "$base/python-$pyKey-win-x64.zip" }
 if (-not $pyFile) {
     $py = "$Stage\python"
     robocopy $pythonHome.FullName $py /E /XD __pycache__ /NFL /NDL /NJH /NJS /NP | Out-Null
@@ -145,7 +152,7 @@ $cfg = "$Stage\model-config-small\models\ollama"
 robocopy "$Stage\model-config\models\ollama" $cfg /E /XF ($big | ForEach-Object Name) /NFL /NDL /NJH /NJS /NP | Out-Null
 $cfgKey = Get-TextHash ((Get-ChildItem $cfg -Recurse -File | Sort-Object FullName | ForEach-Object { $_.FullName.Substring($cfg.Length) + ':' + (Get-Sha256 $_.FullName) }) -join "`n")
 $cfgFile = Find-Previous 'model-config' $cfgKey
-$cfgUrl = if ($cfgFile) { $previous['model-config'].url } else { "$base/model-config-$cfgKey.zip" }
+$cfgUrl = if ($cfgFile) { Get-ReusedUrl 'model-config' (Split-Path $cfgFile -Leaf) } else { "$base/model-config-$cfgKey.zip" }
 if (-not $cfgFile) { $cfgFile = New-ComponentZip "$Stage\model-config-small" "model-config-$cfgKey.zip" }
 Add-Component @{ id = 'model-config'; version = $cfgKey; kind = 'overlay'; target = '.'; strip = 'model-config-small'; url = $cfgUrl } $cfgFile -Ours:($cfgUrl.StartsWith($base))
 # A blob can be fetched through any registry repository that holds it; try the models it belongs to.
