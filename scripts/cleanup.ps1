@@ -9,7 +9,7 @@
 param([string]$Root = '')
 $ErrorActionPreference = 'Stop'
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
-$Keep = @{ Builds = 2; Releases = 2; VmLogs = 3; LogDays = 14 }
+$Keep = @{ Builds = 2; Releases = 2; VmLogs = 3; OllamaLogs = 10; LogDays = 14 }
 
 $version = (Get-Content "$Root\src\eatastar\outputs\client\package.json" -Raw | ConvertFrom-Json).version
 $doomed = New-Object System.Collections.ArrayList
@@ -47,6 +47,9 @@ Add-Doomed (Get-Item "$Root\downloads\ollama" -ErrorAction SilentlyContinue)
 
 # Logs nobody reads: the newest few VM runs, and nothing older than two weeks.
 Add-Doomed (Get-Children "$Root\logs\vm" | Sort-Object LastWriteTime -Descending | Select-Object -Skip $Keep.VmLogs)
+# Ollama writes one log per start; only the latest few help when something goes wrong.
+$ollamaRuns = Get-Children "$Root\logs" 'ollama-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -Skip $Keep.OllamaLogs
+foreach ($run in $ollamaRuns) { Add-Doomed $run; Add-Doomed (Get-Item "$($run.FullName).out" -ErrorAction SilentlyContinue) }
 $cutoff = (Get-Date).AddDays(-$Keep.LogDays)
 if (Test-Path "$Root\logs") { Add-Doomed (Get-ChildItem "$Root\logs" -Recurse -File -Force | Where-Object { $_.LastWriteTime -lt $cutoff -and $_.FullName -notlike "$Root\logs\vm\*" }) }
 
