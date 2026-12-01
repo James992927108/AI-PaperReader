@@ -17,3 +17,10 @@
   3. 本資料夾 `git add -A && git commit`，打同版號 tag：`git tag -a vX.Y.Z -m "Eatastar vX.Y.Z"`
   4. `git push origin main --tags`
 - `-Bump none` 只重建、不改版號、不打 tag。
+
+## agy（Gemini）分工
+全域規則：`~/.claude/CLAUDE.md`「跨模型分流」與 `~/.claude/skills/agy/SKILL.md`。這個專案交給 agy（唯讀，改檔與 git 仍由 Claude 做）：
+- 讀 log 找問題：`logs\ollama-*.log`、`data\MarginChat\logs\startup.log`、E2E 或 build 的長輸出。結論要抽查（grep 對數字）再採用。
+- 發版前的反方審查：`publish-release.ps1 -Upload` 前，讓 agy 讀 `git diff <上一版 tag>..HEAD` 找跨平台、邊界與對使用者資料（`data\`、`config\terms.txt`）的風險。
+- 讀論文 PDF、長規格書。
+- 不帶 `--model`（用預設模型）；agy 失敗或逾時就由 Claude 自己處理，不重試。
