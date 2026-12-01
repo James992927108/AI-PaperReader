@@ -91,4 +91,30 @@ Test-Case 'zip entries use forward slashes and keep non-ASCII names' {
     } finally { Remove-Item $dir -Recurse -Force }
 }
 
+Test-Case 'cleanup keeps the current release, the newest builds and what the manifest uses' {
+    $r = New-TempDir
+    try {
+        Write-Json "$r\src\eatastar\outputs\client\package.json" @{ version = '1.9.2' }
+        Write-Json "$r\config\manifest.json" @{ components = @(@{ id = 'eatastar'; file = 'eatastar-1.9.2-win-x64.zip' }, @{ id = 'ollama'; version = '0.40.18'; file = 'ollama-windows-amd64.zip' }) }
+        New-Item -ItemType Directory -Force "$r\src\eatastar\outputs\windows", "$r\src\eatastar\work\e2e", "$r\src\eatastar\work\store-tests", "$r\downloads\packages", "$r\data\MarginChat", "$r\logs\vm" | Out-Null
+        foreach ($v in '1.8.0', '1.9.1', '1.9.2', '1.10.0') {
+            New-Item -ItemType Directory -Force "$r\src\eatastar\work\desktop-package-$v", "$r\downloads\release\v$v" | Out-Null
+            Set-Content "$r\src\eatastar\outputs\windows\AI-Embedded-Paper-PDF-Reader-$v-Windows-x64.zip" x
+        }
+        foreach ($d in 'AI-PaperReader-v1.9.2', 'AI-PaperReader-v1.9.1', 'AI-PaperReader-update-v1.9.1-to-v1.9.2', 'AI-PaperReader-update-v1.9.0-to-v1.9.1') { New-Item -ItemType Directory -Force "$r\downloads\share\$d" | Out-Null }
+        foreach ($f in 'eatastar-1.9.2-win-x64.zip', 'eatastar-1.9.1-win-x64.zip', 'ollama-windows-amd64-0.40.18.zip', 'x.part') { Set-Content "$r\downloads\packages\$f" x }
+        Set-Content "$r\downloads\share\old.zip" x; Set-Content "$r\data\MarginChat\keep.txt" x
+        Set-Content "$r\logs\old.log" x; (Get-Item "$r\logs\old.log").LastWriteTime = (Get-Date).AddDays(-30); Set-Content "$r\logs\new.log" x
+        1..5 | ForEach-Object { New-Item -ItemType Directory "$r\logs\vm\run-$_" | Out-Null; (Get-Item "$r\logs\vm\run-$_").LastWriteTime = (Get-Date).AddMinutes($_) }
+        $null = & "$PSScriptRoot\..\cleanup.ps1" -Root $r
+        Assert-Equal 'desktop-package-1.10.0,desktop-package-1.9.2,e2e' ((Get-ChildItem "$r\src\eatastar\work" | Sort-Object Name).Name -join ',') 'work'
+        Assert-Equal 'AI-Embedded-Paper-PDF-Reader-1.10.0-Windows-x64.zip,AI-Embedded-Paper-PDF-Reader-1.9.2-Windows-x64.zip' ((Get-ChildItem "$r\src\eatastar\outputs\windows" | Sort-Object Name).Name -join ',') 'builds'
+        Assert-Equal 'v1.10.0,v1.9.2' ((Get-ChildItem "$r\downloads\release" | Sort-Object Name).Name -join ',') 'releases'
+        Assert-Equal 'AI-PaperReader-update-v1.9.1-to-v1.9.2,AI-PaperReader-v1.9.2' ((Get-ChildItem "$r\downloads\share" | Sort-Object Name).Name -join ',') 'share'
+        Assert-Equal 'eatastar-1.9.2-win-x64.zip,ollama-windows-amd64-0.40.18.zip' ((Get-ChildItem "$r\downloads\packages" | Sort-Object Name).Name -join ',') 'packages'
+        Assert-Equal 'new.log,vm' ((Get-ChildItem "$r\logs" | Sort-Object Name).Name -join ',') 'logs'
+        Assert-Equal 'run-3,run-4,run-5' ((Get-ChildItem "$r\logs\vm" | Sort-Object Name).Name -join ',') 'vm logs'
+        if (-not (Test-Path "$r\data\MarginChat\keep.txt")) { throw 'data 被刪了' }
+    } finally { Remove-Item $r -Recurse -Force }
+}
 if ($failed) { "$failed 項失敗"; exit 1 } else { '全部通過' }

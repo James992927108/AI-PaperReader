@@ -72,3 +72,6 @@ if ($Bump -ne 'none') {
     New-ReleaseTag (Join-Path $Root 'src\eatastar') $ver
     "已 commit 並打 tag v$ver（src\eatastar）"
 }
+
+# Old builds, packages and logs are not kept (scripts\cleanup.ps1).
+& "$PSScriptRoot\cleanup.ps1"

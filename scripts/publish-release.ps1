@@ -184,3 +184,6 @@ if ($Upload) {
     if ($LASTEXITCODE -ne 0) { throw '上傳 GitHub Release 失敗' }
     "已上傳：https://github.com/$repo/releases/tag/v$version"
 }
+
+# Old builds, packages and logs are not kept (scripts\cleanup.ps1).
+& "$PSScriptRoot\cleanup.ps1"
