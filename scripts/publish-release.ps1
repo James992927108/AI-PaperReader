@@ -185,9 +185,15 @@ $ourBytes = ($uploads | ForEach-Object { (Get-Item $_).Length } | Measure-Object
 if ($Upload) {
     $notes = ((Get-Content "$Root\CHANGELOG.md" -Raw -Encoding UTF8) -split '(?m)^## ')[1] -replace '^[^\r\n]*\r?\n', ''
     $assets = @($uploads) + "$Release\manifest.json"
-    gh release view "v$version" -R $repo *> $null
-    if ($LASTEXITCODE -eq 0) { gh release upload "v$version" @assets -R $repo --clobber }
-    else { gh release create "v$version" @assets -R $repo --title "AI-PaperReader v$version" --notes $notes --verify-tag }
+    # gh writes "release not found" to stderr, which Stop turns into an exception; the notes go in
+    # a file because a changelog starting with "- " would be read as options.
+    $exists = $false
+    try { gh release view "v$version" -R $repo *> $null; $exists = $LASTEXITCODE -eq 0 } catch { $exists = $false }
+    $notesFile = "$Release\release-notes.md"
+    [IO.File]::WriteAllText($notesFile, $notes, (New-Object Text.UTF8Encoding($false)))
+    if ($exists) { gh release upload "v$version" @assets -R $repo --clobber }
+    else { gh release create "v$version" @assets -R $repo --title "AI-PaperReader v$version" --notes-file $notesFile --verify-tag }
+    Remove-Item $notesFile
     if ($LASTEXITCODE -ne 0) { throw '上傳 GitHub Release 失敗' }
     "已上傳：https://github.com/$repo/releases/tag/v$version"
 }
