@@ -1,28 +1,28 @@
 {
     "schemaVersion":  1,
-    "version":  "1.9.3",
+    "version":  "1.9.4",
     "repo":  "James992927108/AI-PaperReader",
     "components":  [
                        {
                            "id":  "framework",
-                           "version":  "1.9.3",
-                           "file":  "AI-PaperReader-v1.9.3.zip",
+                           "version":  "1.9.4",
+                           "file":  "AI-PaperReader-v1.9.4.zip",
                            "kind":  "overlay",
                            "target":  ".",
                            "strip":  "AI-PaperReader",
-                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.3/AI-PaperReader-v1.9.3.zip",
-                           "size":  14752,
-                           "sha256":  "f7db252aca152cf5378b90982ebf49f0897fa73e313c71861f1cacf536123982"
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.4/AI-PaperReader-v1.9.4.zip",
+                           "size":  15449,
+                           "sha256":  "3160d905524ff688d2fcc57fb233e29311b54505f167a2f3f358847d6bf6208a"
                        },
                        {
                            "id":  "eatastar",
-                           "version":  "1.9.3",
-                           "file":  "eatastar-1.9.3-win-x64.zip",
+                           "version":  "1.9.4",
+                           "file":  "eatastar-1.9.4-win-x64.zip",
                            "kind":  "zip",
                            "target":  "apps/eatastar",
-                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.3/eatastar-1.9.3-win-x64.zip",
-                           "size":  146241569,
-                           "sha256":  "4f65d6cdad8de3b66e54c1ca7be597ccac770fd1f95068b884a10f1ccd6e543d"
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.4/eatastar-1.9.4-win-x64.zip",
+                           "size":  146241839,
+                           "sha256":  "f39006b76ea05634fb96b7765d25da7d3b3c2551345ec1844918323d6de856f6"
                        },
                        {
                            "id":  "python",

@@ -38,7 +38,33 @@ function Write-JsonAtomic([string]$path, $value) {
     [IO.File]::WriteAllText($temporary, ($value | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
     Move-Item $temporary $path -Force
 }
-function Get-Sha256([string]$path) { (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+# Hashed in chunks so a progress bar can move: the models are several GB and Get-FileHash
+# shows nothing for minutes, which looks like a hang.
+function Get-Sha256([string]$path) {
+    # .NET resolves relative paths against the process directory, not PowerShell's current location.
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $total = [math]::Max([int64]1, $stream.Length)
+        $buffer = New-Object byte[] (4MB)
+        $name = Split-Path $path -Leaf
+        $done = 0L; $shown = -1
+        while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            [void]$sha.TransformBlock($buffer, 0, $read, $null, 0)
+            $done += $read
+            $percent = [int](100 * $done / $total)
+            # Write-Progress is slow on PowerShell 5.1: only when the percentage changes.
+            if ($percent -ne $shown -and $total -gt 64MB) {
+                Write-Progress -Id 2 -ParentId 1 -Activity "驗證 $name" -Status ('{0} / {1}' -f (Format-Size $done), (Format-Size $total)) -PercentComplete $percent
+                $shown = $percent
+            }
+        }
+        [void]$sha.TransformFinalBlock($buffer, 0, 0)
+        Write-Progress -Id 2 -Activity "驗證 $name" -Completed
+        ([BitConverter]::ToString($sha.Hash) -replace '-', '').ToLowerInvariant()
+    } finally { $stream.Dispose(); $sha.Dispose() }
+}
 function Format-Size([double]$bytes) { if ($bytes -le 0) { '0' } elseif ($bytes -ge 1GB) { '{0:N1} GB' -f ($bytes / 1GB) } elseif ($bytes -ge 1MB) { '{0:N0} MB' -f ($bytes / 1MB) } else { '{0:N0} KB' -f [math]::Max(1, $bytes / 1KB) } }
 
 # Targets come from a downloaded manifest: never let one point outside the app folder.
@@ -187,18 +213,24 @@ try { if (Test-Path $InstalledPath) { $saved = Read-Json $InstalledPath; $instal
 catch { "installed.json 讀不到，重新檢查每個元件。"; $installed = @{} }
 
 "AI-PaperReader v$($plan.version)：檢查 $($plan.components.Count) 個元件"
+$index = 0
 $work = foreach ($component in $plan.components) {
+    $index++
+    Write-Progress -Id 1 -Activity "檢查元件 $index / $($plan.components.Count)" -Status "$($component.id)（$(Format-Size $component.size)）" -PercentComplete ([int](100 * ($index - 1) / $plan.components.Count))
     $target = if ($component.kind -eq 'overlay') { $Root } else { Resolve-Target $component.target }
     $have = $installed[$component.id]
-    if ($have -and $have.sha256 -eq $component.sha256 -and (Test-Path $target)) { [pscustomobject]@{ Component = $component; Action = 'skip'; File = $null }; continue }
-    $local = Find-Local $component $folders
-    if ($local) { [pscustomobject]@{ Component = $component; Action = 'local'; File = $local } }
-    else { [pscustomobject]@{ Component = $component; Action = 'download'; File = $null } }
-}
-foreach ($item in $work) {
+    $item = if ($have -and $have.sha256 -eq $component.sha256 -and (Test-Path $target)) { [pscustomobject]@{ Component = $component; Action = 'skip'; File = $null } }
+    else {
+        $local = Find-Local $component $folders
+        if ($local) { [pscustomobject]@{ Component = $component; Action = 'local'; File = $local } }
+        else { [pscustomobject]@{ Component = $component; Action = 'download'; File = $null } }
+    }
+    # Printed as soon as each component is checked, not after all of them.
     $label = @{ skip = '已安裝'; local = '本機檔案'; download = '下載' }[$item.Action]
-    '  {0,-8} {1} {2}（{3}）' -f $label, $item.Component.id, $item.Component.version, (Format-Size $item.Component.size)
+    Write-Host ('  {0,-8} {1} {2}（{3}）' -f $label, $component.id, $component.version, (Format-Size $component.size))
+    $item
 }
+Write-Progress -Id 1 -Activity '檢查元件' -Completed
 $todo = @($work | Where-Object Action -ne 'skip')
 $downloadBytes = ($todo | Where-Object Action -eq 'download' | ForEach-Object { [double]$_.Component.size } | Measure-Object -Sum).Sum
 function Complete-Setup {
