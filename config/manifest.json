@@ -1,28 +1,28 @@
 {
     "schemaVersion":  1,
-    "version":  "1.10.0",
+    "version":  "1.10.1",
     "repo":  "James992927108/AI-PaperReader",
     "components":  [
                        {
                            "id":  "framework",
-                           "version":  "1.10.0",
-                           "file":  "AI-PaperReader-v1.10.0.zip",
+                           "version":  "1.10.1",
+                           "file":  "AI-PaperReader-v1.10.1.zip",
                            "kind":  "overlay",
                            "target":  ".",
                            "strip":  "AI-PaperReader",
-                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.10.0/AI-PaperReader-v1.10.0.zip",
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.10.1/AI-PaperReader-v1.10.1.zip",
                            "size":  15354,
-                           "sha256":  "1c66d390057be0c0519f2224440a54ca541324196a3152110acc11fac89efba2"
+                           "sha256":  "ea528849cb3772ea29b68c6b4f14eba03abcfa23a93b41f285e0b61139ab84f4"
                        },
                        {
                            "id":  "eatastar",
-                           "version":  "1.10.0",
-                           "file":  "eatastar-1.10.0-win-x64.zip",
+                           "version":  "1.10.1",
+                           "file":  "eatastar-1.10.1-win-x64.zip",
                            "kind":  "zip",
                            "target":  "apps/eatastar",
-                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.10.0/eatastar-1.10.0-win-x64.zip",
-                           "size":  146243475,
-                           "sha256":  "a306fa2c270e5f8adbb78e404d75e51a24e997f96395faa759fde92bee8d040b"
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.10.1/eatastar-1.10.1-win-x64.zip",
+                           "size":  146251503,
+                           "sha256":  "ea9175cc43301ff74c8af8bdd79fb3287f25ce29554aefdf43c3a831b938c649"
                        },
                        {
                            "id":  "python",
