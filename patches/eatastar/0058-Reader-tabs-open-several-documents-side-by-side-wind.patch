@@ -1,0 +1,568 @@
+From f4db3bda67c212b95eae3a2ea888ec6c97762571 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 11:15:12 +0800
+Subject: [PATCH] Reader tabs: open several documents side by side; window
+ title shows the document
+
+- The window title is "<file> - AI-Embedded Paper PDF Reader" while a document is open.
+- A tab strip above the reader lists the open documents; switching a tab switches to the
+  conversation that owns it. Only the shown tab mounts a reader; page, scroll and zoom are
+  restored per document as before.
+- Tabs are remembered across restarts, dropped when their conversation or document goes,
+  and capped at 20.
+- Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+PageDown / Ctrl+PageUp switch, Ctrl+W or middle click
+  closes; also from inside an ebook chapter, never behind a modal dialog.
+- Deleting another conversation from the sidebar no longer closes the document being read.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ outputs/client/e2e/app.ts                     | 10 +--
+ outputs/client/e2e/reader-tabs.spec.ts        | 66 ++++++++++++++++
+ outputs/client/src/App.tsx                    | 75 +++++++++++++++++--
+ outputs/client/src/adapters/reader-session.ts |  7 ++
+ outputs/client/src/components/EbookReader.tsx |  2 +
+ outputs/client/src/components/ReaderTabs.tsx  | 32 ++++++++
+ outputs/client/src/components/reader-tabs.css | 15 ++++
+ outputs/client/src/domain/reader-tabs.ts      | 65 ++++++++++++++++
+ outputs/client/src/i18n/messages.ts           |  4 +
+ outputs/client/src/i18n/traditional.ts        |  4 +
+ .../client/src/i18n/translations-reader.ts    |  4 +
+ outputs/client/tests/reader-tabs.test.ts      | 70 +++++++++++++++++
+ 12 files changed, 343 insertions(+), 11 deletions(-)
+ create mode 100644 outputs/client/e2e/reader-tabs.spec.ts
+ create mode 100644 outputs/client/src/components/ReaderTabs.tsx
+ create mode 100644 outputs/client/src/components/reader-tabs.css
+ create mode 100644 outputs/client/src/domain/reader-tabs.ts
+ create mode 100644 outputs/client/tests/reader-tabs.test.ts
+
+diff --git a/outputs/client/e2e/app.ts b/outputs/client/e2e/app.ts
+index 0116f7e..743a508 100644
+--- a/outputs/client/e2e/app.ts
++++ b/outputs/client/e2e/app.ts
+@@ -29,9 +29,9 @@ export function newProfile(): string {
+   return mkdtempSync(join(work, 'profile-'));
+ }
+ 
+-/** A 12-page English PDF, generated once with the pdf2zh venv (PyMuPDF). */
+-export function fixturePdf(): string {
+-  const file = join(work, 'fixture-12-pages.pdf');
++/** A 12-page English PDF, generated once with the pdf2zh venv (PyMuPDF). A different topic gives a different file. */
++export function fixturePdf(topic = 'Attention and memory'): string {
++  const file = join(work, topic === 'Attention and memory' ? 'fixture-12-pages.pdf' : `fixture-${topic.replace(/\W+/g, '-').toLowerCase()}.pdf`);
+   if (existsSync(file)) return file;
+   mkdirSync(work, { recursive: true });
+   const python = [join(root, 'apps', 'pdf2zh', 'Scripts', 'python.exe'), join(root, 'apps', 'python', 'python.exe')].find(existsSync)!;
+@@ -40,14 +40,14 @@ import sys, pymupdf
+ doc = pymupdf.open()
+ for n in range(12):
+     page = doc.new_page()
+-    page.insert_text((72, 80), f"Section {n + 1}: Attention and memory", fontsize=16)
++    page.insert_text((72, 80), f"Section {n + 1}: {sys.argv[2]}", fontsize=16)
+     body = ("Readers remember more when they explain each idea in their own words. "
+             "This page describes how a reading assistant can translate the text ahead of the reader, "
+             "so that the next pages are ready before they are needed. ") * 4
+     page.insert_textbox(pymupdf.Rect(72, 110, 540, 700), body, fontsize=11)
+ doc.save(sys.argv[1])
+ `;
+-  execFileSync(python, ['-c', script, file]);
++  execFileSync(python, ['-c', script, file, topic]);
+   return file;
+ }
+ 
+diff --git a/outputs/client/e2e/reader-tabs.spec.ts b/outputs/client/e2e/reader-tabs.spec.ts
+new file mode 100644
+index 0000000..74443df
+--- /dev/null
++++ b/outputs/client/e2e/reader-tabs.spec.ts
+@@ -0,0 +1,66 @@
++import { test, expect, type Page } from '@playwright/test';
++import { close, fixturePdf, goToPage, launch, newProfile, pageNumber } from './app';
++
++const APP = 'AI-Embedded Paper PDF Reader';
++const FIRST = 'fixture-12-pages.pdf', SECOND = 'fixture-vision-transformers.pdf', THIRD = 'fixture-graph-networks.pdf';
++const names = (page: Page) => page.locator('.reader-tab-label span').allInnerTexts();
++
++test('several PDFs open as tabs that keep their page, follow the window title and survive a restart', async () => {
++  const profile = newProfile();
++  const files = [fixturePdf(), fixturePdf('Vision transformers'), fixturePdf('Graph networks')];
++  let reader = await launch(profile);
++  try {
++    const { page } = reader;
++    const tabs = page.locator('.reader-tab');
++    const input = 'input[aria-label="選擇 PDF 或電子書"]';
++    await expect(page).toHaveTitle(APP);
++
++    await page.setInputFiles(input, files[0]);
++    await expect(tabs).toHaveCount(1, { timeout: 90_000 });
++    await expect(page).toHaveTitle(`${FIRST} - ${APP}`);
++    await goToPage(page, 4);
++    await expect.poll(() => pageNumber(page)).toBe('4');
++
++    await page.setInputFiles(input, files[1]);
++    await expect(tabs).toHaveCount(2, { timeout: 90_000 });
++    await expect(page).toHaveTitle(`${SECOND} - ${APP}`);
++    await expect(tabs.nth(1)).toHaveClass(/active/);
++
++    await tabs.nth(0).locator('.reader-tab-label').click();
++    await expect(page).toHaveTitle(`${FIRST} - ${APP}`);
++    await expect.poll(() => pageNumber(page), { timeout: 30_000 }).toBe('4');
++
++    // A new document opens next to the one being read.
++    await page.setInputFiles(input, files[2]);
++    await expect(tabs).toHaveCount(3, { timeout: 90_000 });
++    expect(await names(page)).toEqual([FIRST, THIRD, SECOND]);
++    await expect(tabs.nth(1)).toHaveClass(/active/);
++
++    await page.keyboard.press('Control+Tab');
++    await expect(tabs.nth(2)).toHaveClass(/active/);
++    await expect(page).toHaveTitle(`${SECOND} - ${APP}`);
++  } finally { await close(reader); }
++
++  reader = await launch(profile);
++  try {
++    const { page } = reader;
++    const tabs = page.locator('.reader-tab');
++    await expect(tabs).toHaveCount(3, { timeout: 60_000 });
++    expect(await names(page)).toEqual([FIRST, THIRD, SECOND]);
++    await expect(page).toHaveTitle(`${SECOND} - ${APP}`);
++
++    await page.keyboard.press('Control+w');
++    await expect(tabs).toHaveCount(2);
++    await expect(page).toHaveTitle(`${THIRD} - ${APP}`);
++
++    await tabs.nth(0).locator('.reader-tab-label').click();
++    await expect.poll(() => pageNumber(page), { timeout: 30_000 }).toBe('4');
++    await tabs.nth(0).locator('.reader-tab-close').click();
++    await expect(tabs).toHaveCount(1);
++    await expect(page).toHaveTitle(`${THIRD} - ${APP}`);
++
++    await page.keyboard.press('Control+w');
++    await expect(tabs).toHaveCount(0);
++    await expect(page).toHaveTitle(APP);
++  } finally { await close(reader); }
++});
+diff --git a/outputs/client/src/App.tsx b/outputs/client/src/App.tsx
+index 4d0656e..76418ff 100644
+--- a/outputs/client/src/App.tsx
++++ b/outputs/client/src/App.tsx
+@@ -25,6 +25,7 @@ import { isAnnotationGenerating } from './domain/annotation-state';
+ import type { TrashTarget } from './domain/trash';
+ import { TrashDialog } from './components/TrashDialog';
+ import { ReaderHome } from './components/ReaderHome';
++import { ReaderTabs, type ReaderTabItem } from './components/ReaderTabs';
+ import { ReaderHomeMenu } from './components/ReaderHomeMenu';
+ import { loadDocumentContextMode, saveDocumentContextMode } from './adapters/document-context';
+ import type { DocumentContextMode } from './domain/document-context';
+@@ -32,7 +33,8 @@ import { freezeContext } from './domain/context-pool';
+ import { useLocalLibrary } from './hooks/useLocalLibrary';
+ import { conversationFileGroups, fileAnnotationCounter, localDocumentReferences, projectFileAnnotations } from './domain/local-library';
+ import type { LocalDocumentGroup, LocalDocumentReference } from './domain/local-library';
+-import { loadReaderSession, saveReaderSession } from './adapters/reader-session';
++import { loadReaderSession, loadReaderTabs, saveReaderSession, saveReaderTabs } from './adapters/reader-session';
++import { closeTab, liveTabs, neighbourTab, openTab, tabShortcut, type ReaderTab } from './domain/reader-tabs';
+ import { changeAnnotationColor } from './domain/highlight-colors';
+ import { TranslationButton, TranslationProvider, useTranslation } from './components/Translation';
+ import { VirtualChatMessage } from './components/VirtualChatMessage';
+@@ -54,7 +56,8 @@ import { parseDocumentFile, documentFileKind, DOCUMENT_ACCEPT, READER_ACCEPT } f
+ import type { CSSProperties } from 'react';
+ import { ResizeHandle, SplitLayoutMenu } from './components/SplitLayout';
+ import { AUTO_ROW_MIN_WIDTH, DEFAULT_SPLIT_LAYOUT, clampChatShare, clampSidebar, parseSplitLayout, resolveOrientation, shareFromPointer } from './domain/split-layout';
+-const SIDEBAR_COLLAPSED_KEY = 'ai-paper-pdf-reader.sidebar-collapsed.v1';
++const APP_NAME = 'AI-Embedded Paper PDF Reader';
++const SIDEBAR_COLLAPSED_KEY ='ai-paper-pdf-reader.sidebar-collapsed.v1';
+ const SPLIT_LAYOUT_KEY = 'ai-paper-pdf-reader.split-layout.v1';
+ 
+ const DEFAULT_SETTINGS: ModelSettings = { mode: 'demo', baseURL: 'https://api.openai.com/v1', model: '', systemPrompt: DEFAULT_RESPONSE_PROMPT, hasApiKey: false, apiFormat: 'openai-chat', profiles: [], activeProfileId: null, persistence: 'session' };
+@@ -70,7 +73,7 @@ const errorText = (e: unknown) => e instanceof Error ? e.message : t("操作未
+ 
+ export default function App() {
+   const locale = useLocale();
+-  useEffect(() => { document.documentElement.lang = locale; document.documentElement.dir = localeDirection(locale); document.title = 'AI-Embedded Paper PDF Reader'; desktop()?.setLocale?.(locale); }, [locale]);
++  useEffect(() => { document.documentElement.lang = locale; document.documentElement.dir = localeDirection(locale); desktop()?.setLocale?.(locale); }, [locale]);
+   const { workspace, current, update, saveStatus, loadError, flush, checkpoint, invalidateCheckpoint, recover, purge, removeChatTurns, backupWarning, lastBackup } = useWorkspace();
+   const [turnBusy, setTurnBusy] = useState(false);
+   const [chatAnnotationRequest, setChatAnnotationRequest] = useState<{ id: string; serial: number } | null>(null);
+@@ -192,6 +195,9 @@ export default function App() {
+   useEffect(() => { if (conversationIds) pruneChatPositions(JSON.parse(conversationIds)); }, [conversationIds]);
+   const openDocument = active?.documents?.find(d => d.id === openDocumentId);
+   const splitActive = Boolean(openDocument && !readerFocused);
++  // Electron mirrors document.title into the window title and taskbar entry.
++  const titleName = openDocument?.name;
++  useEffect(() => { document.title = titleName ? `${titleName} - ${APP_NAME}` : APP_NAME; }, [titleName]);
+   const reopenDocument = active?.documents?.find(document => lastReader?.conversationId === active.id && document.id === lastReader.documentId) || active?.documents?.find(document => document.kind === 'pdf') || active?.documents?.[0];
+   useEffect(() => { if (chatTextReference && (!active || !hasChatTextSource(active, chatTextReference))) setChatTextReference(null); }, [active, chatTextReference]);
+   const activeFileGroups = useMemo(() => active ? conversationFileGroups(library.groups, active) : [], [library.groups, active]);
+@@ -239,7 +245,62 @@ export default function App() {
+     if (active && openDocument) { const next: ReaderSession = { conversationId: active.id, documentId: openDocument.id, mode: 'closed' }; setLastReader(next); saveReaderSession(next); }
+     setOpenAnnotationId(null); setOpenDocumentId(null);
+   }
+-  const viewMode: 'chat' | 'split' | 'reading' = readerFocused ? 'reading' : openDocument ? 'split' : 'chat';
++  // Every way of opening a document ends with it shown, so tabs follow the shown document
++  // instead of each open path adding its own.
++  const [readerTabs, setReaderTabs] = useState<ReaderTab[]>(loadReaderTabs);
++  const activeTab = useMemo<ReaderTab | null>(() => active && openDocument ? { conversationId: active.id, documentId: openDocument.id } : null, [active?.id, openDocument?.id]);
++  const previousTab = useRef<ReaderTab | null>(null);
++  useEffect(() => {
++    if (!activeTab) return;
++    // Read the ref now: the updater may run after the next line has moved it on.
++    const previous = previousTab.current;
++    setReaderTabs(tabs => openTab(tabs, activeTab, previous));
++    previousTab.current = activeTab;
++  }, [activeTab]);
++  useEffect(() => { if (workspace) setReaderTabs(tabs => liveTabs(tabs, workspace)); }, [workspace]);
++  useEffect(() => { saveReaderTabs(readerTabs); }, [readerTabs]);
++  const tabItems = useMemo<ReaderTabItem[]>(() => readerTabs.flatMap(tab => {
++    const owner = workspace?.conversations.find(c => c.id === tab.conversationId);
++    const source = owner?.documents?.find(d => d.id === tab.documentId);
++    return owner && source ? [{ ...tab, name: source.name, conversationTitle: owner.title }] : [];
++  }), [readerTabs, workspace]);
++  const tabsShown = Boolean(openDocument || readerFocused) && tabItems.length > 0;
++  const tabsBusy = fileBusy || turnBusy || closing;
++  const tabsLocked = () => fileOperation.current || closingRef.current;
++  function showTab(tab: ReaderTab) {
++    if (tabsLocked()) return;
++    const source = current.current?.conversations.find(c => c.id === tab.conversationId && c.deletedAt === undefined)?.documents?.find(d => d.id === tab.documentId);
++    if (source) openReaderReference({ conversationId: tab.conversationId, document: source }, readerFocused ? 'focused' : 'split');
++  }
++  function closeReaderTab(tab: ReaderTab | null) {
++    if (tabsLocked()) return;
++    const showing = !!tab && !!activeTab && tab.conversationId === activeTab.conversationId && tab.documentId === activeTab.documentId;
++    const { tabs, next } = tab ? closeTab(readerTabs, tab, activeTab) : { tabs: readerTabs, next: undefined };
++    if (next) showTab(next); else if (next === null || showing || !tab) closeReader();
++    setReaderTabs(tabs);
++  }
++  const tabKeys = useRef({ showTab, closeReaderTab, readerTabs, activeTab, tabsShown });
++  tabKeys.current = { showTab, closeReaderTab, readerTabs, activeTab, tabsShown };
++  useEffect(() => {
++    const onKey = (event: KeyboardEvent) => {
++      const action = tabShortcut(event);
++      const { showTab, closeReaderTab, readerTabs, activeTab, tabsShown } = tabKeys.current;
++      // Only while the tab strip is on screen, and never behind a modal dialog.
++      if (!action || !tabsShown || event.defaultPrevented || document.querySelector('dialog[open]')) return;
++      if (action === 'close') {
++        if (!activeTab) return;
++        event.preventDefault(); if (!event.repeat) closeReaderTab(activeTab);
++        return;
++      }
++      const next = neighbourTab(readerTabs, activeTab, action === 'next' ? 1 : -1);
++      if (!next) return;
++      // Each switch reloads the document, so a held key switches once.
++      event.preventDefault(); if (!event.repeat) showTab(next);
++    };
++    window.addEventListener('keydown', onKey);
++    return () => window.removeEventListener('keydown', onKey);
++  }, []);
++  const viewMode:'chat' | 'split' | 'reading' = readerFocused ? 'reading' : openDocument ? 'split' : 'chat';
+   function showChatOnly() {
+     if (fileOperation.current) return;
+     if (openDocument) closeReader();
+@@ -309,7 +370,9 @@ export default function App() {
+     if (fileOperation.current) return;
+     const conversation = current.current?.conversations.find(c => c.id === id);
+     if (mainRequest.current?.conversationId === id || conversation?.annotations.some(isAnnotationGenerating)) { notify('请等这个对话的回答完成，或停止生成后再删除。'); return; }
+-    try { update(w => deleteConversation(w, id)); setOpenAnnotationId(null); setOpenDocumentId(null); notify('对话已移入回收站，可在那里恢复或永久删除。'); }
++    // Deleting another conversation leaves the document being read open.
++    const wasActive = current.current?.activeConversationId === id;
++    try { update(w => deleteConversation(w, id)); if (wasActive) { setOpenAnnotationId(null); setOpenDocumentId(null); } notify('对话已移入回收站，可在那里恢复或永久删除。'); }
+     catch (e) { notify(errorText(e)); }
+   }
+   async function runMain(conversationId: string, messageId: string, versionId: string, messages: InputMessage[], variant = 0) {
+@@ -618,7 +681,7 @@ export default function App() {
+       <ChatView key={active.id} chatFontScale={chatFontScale} onChatFontScale={setChatFontScale} visible={!readerFocused} fileGroups={activeFileGroups} filesLoading={library.loading} conversation={active} isRunning={mainBusyId === active.id} globallyBusy={mainBusyId !== null || modelSwitchBusy || fileBusy || turnBusy} turnDeleteDisabled={workspace.conversations.some(conversation => conversation.annotations.some(isAnnotationGenerating))} textReference={chatTextReference} onClearTextReference={() => setChatTextReference(null)} modelSwitchDisabled={modelSwitchBusy || mainBusyId !== null || turnBusy || active.annotations.some(isAnnotationGenerating)} onChooseModel={id => { void chooseModel(id).catch(e => notify(errorText(e))); }} onManageModels={() => setSettingsOpen(true)} settings={settings} openAnnotationId={openAnnotationId} onOpen={setOpenAnnotationId} onSend={(q, ids) => sendMain(active.id, q, ids, chatTextReference || undefined)} onDeleteTurn={id => removeTurn(active.id, id)} onDeleteTurns={ids => removeTurn(active.id, ids)} annotationChatRequest={chatAnnotationRequest} onAnnotationReferenceHandled={() => setChatAnnotationRequest(null)} onReferenceToChat={referenceAnnotationToChat} onStop={() => mainRequest.current?.controller.abort()} onRegenerate={id => regenerate(active.id, id)} onVersion={(messageId, versionId) => setVersion(active.id, messageId, versionId)} onCreate={a => addAnnotation(active.id, a)} onUpdate={(id, patch) => editAnnotation(active.id, id, patch)} onAsk={id => askAnnotation(active.id, id)} onReask={(id, action) => reaskAnnotation(active.id, id, action)} onStopAnnotation={id => annotationRequests.current.get(id)?.abort()} onDelete={id => removeAnnotation(active.id, id)} onNotify={notify} onUpload={() => uploadInput.current?.click()} onOpenDocument={id => { const document = active.documents?.find(d => d.id === id); if (document) openReaderReference({ conversationId: active.id, document }, 'split'); }} fileBusy={fileBusy} />
+       </div>
+       {splitActive && <ResizeHandle className={'split-handle split-handle-' + splitOrientation} orientation={splitOrientation === 'row' ? 'vertical' : 'horizontal'} label={t('调整聊天与文件的大小')} valueNow={chatShare * 100} onMove={moveSplit} onEnd={() => commitSplit(dragShare.current)} onReset={() => commitSplit(DEFAULT_SPLIT_LAYOUT[splitOrientation])} onStep={delta => commitSplit(chatShare + (splitOrientation === 'row' ? (rtl() ? -delta : delta) : -delta) * 0.02)} />}
+-      {(openDocument || readerFocused) && <div className="document-pane">{openDocument ? <DocumentReader toolsSlot={readerToolsSlot} onReferenceToChat={referenceAnnotationToChat} figureSettings={settings} onFigureAsk={(id, image, profileId) => void askAnnotation(active.id, id, { image, profileId })} onFigureStrokes={(id, strokes) => { try { mutateConversation(active.id, c => updateFigureStrokes(c, id, strokes)); } catch (error) { notify(errorText(error)); } }} contextMode={contextMode} onContextMode={changeContextMode} onLocation={onReaderLocation} key={openDocument.id} modelLabel={settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")} onOpenModelSettings={() => setSettingsOpen(true)} onBackup={() => void downloadBackup(active.id)} focused={readerFocused} onOpenFile={chooseReaderFile} source={openDocument} conversationId={active.id} annotations={readerAnnotations} reservedColors={active.annotations.map(a => a.color)} openAnnotationId={openAnnotationId} onOpen={setOpenAnnotationId} onCreate={a => addAnnotation(active.id, a)} onUpdate={(id, patch) => editAnnotation(active.id, id, patch)} onAsk={id => askAnnotation(active.id, id)} onReask={(id, action) => reaskAnnotation(active.id, id, action)} onStop={id => annotationRequests.current.get(id)?.abort()} onDelete={id => removeAnnotation(active.id, id)} onNotify={notify} disabled={mainBusyId !== null || fileBusy || turnBusy} onClose={closeReader} /> : <ReaderHome menu={homeMenu} onDiscoverModels={() => { setSettingsIntent('discover'); setSettingsOpen(true); }} settings={settings} onChooseModel={id => { void chooseModel(id).catch(error => notify(errorText(error))); }} recent={library.recent} onSetRecentHidden={(selection, hide) => { if (!library.setRecentHidden(selection, hide)) notify(t('阅读列表整理仅在本次有效。')); }} conversations={workspace.conversations} busy={fileBusy || modelSwitchBusy || mainBusyId !== null || annotationRequests.current.size > 0} loading={library.loading} onOpenFile={chooseReaderFile} onOpenDocument={openLibraryDocument} onChat={() => setReaderFocused(false)} onSettings={() => setSettingsOpen(true)} />}</div>}
++      {(openDocument || readerFocused) && <div className="document-pane"><div className="document-pane-body">{tabsShown && <ReaderTabs tabs={tabItems} active={activeTab} disabled={tabsBusy} onSelect={showTab} onClose={closeReaderTab} onOpenFile={chooseReaderFile} />}<div className="document-pane-view">{openDocument ? <DocumentReader toolsSlot={readerToolsSlot} onReferenceToChat={referenceAnnotationToChat} figureSettings={settings} onFigureAsk={(id, image, profileId) => void askAnnotation(active.id, id, { image, profileId })} onFigureStrokes={(id, strokes) => { try { mutateConversation(active.id, c => updateFigureStrokes(c, id, strokes)); } catch (error) { notify(errorText(error)); } }} contextMode={contextMode} onContextMode={changeContextMode} onLocation={onReaderLocation} key={openDocument.id} modelLabel={settings.mode === 'demo' ? t("演示模式") : settings.model || t("连接模型")} onOpenModelSettings={() => setSettingsOpen(true)} onBackup={() => void downloadBackup(active.id)} focused={readerFocused} onOpenFile={chooseReaderFile} source={openDocument} conversationId={active.id} annotations={readerAnnotations} reservedColors={active.annotations.map(a => a.color)} openAnnotationId={openAnnotationId} onOpen={setOpenAnnotationId} onCreate={a => addAnnotation(active.id, a)} onUpdate={(id, patch) => editAnnotation(active.id, id, patch)} onAsk={id => askAnnotation(active.id, id)} onReask={(id, action) => reaskAnnotation(active.id, id, action)} onStop={id => annotationRequests.current.get(id)?.abort()} onDelete={id => removeAnnotation(active.id, id)} onNotify={notify} disabled={mainBusyId !== null || fileBusy || turnBusy} onClose={() => closeReaderTab(activeTab)} /> : <ReaderHome menu={homeMenu} onDiscoverModels={() => { setSettingsIntent('discover'); setSettingsOpen(true); }} settings={settings} onChooseModel={id => { void chooseModel(id).catch(error => notify(errorText(error))); }} recent={library.recent} onSetRecentHidden={(selection, hide) => { if (!library.setRecentHidden(selection, hide)) notify(t('阅读列表整理仅在本次有效。')); }} conversations={workspace.conversations} busy={fileBusy || modelSwitchBusy || mainBusyId !== null || annotationRequests.current.size > 0} loading={library.loading} onOpenFile={chooseReaderFile} onOpenDocument={openLibraryDocument} onChat={() => setReaderFocused(false)} onSettings={() => setSettingsOpen(true)} />}</div></div></div>}
+       </div>
+     </main>
+     <input ref={fileInput} className="visually-hidden" type="file" accept=".json,application/json" onChange={e => { const file = e.target.files?.[0]; if (file) void importBackup(file); }} aria-label={t("导入聊天备份")} />
+diff --git a/outputs/client/src/adapters/reader-session.ts b/outputs/client/src/adapters/reader-session.ts
+index ee37f50..25d4e48 100644
+--- a/outputs/client/src/adapters/reader-session.ts
++++ b/outputs/client/src/adapters/reader-session.ts
+@@ -1,4 +1,5 @@
+ import { RECENT_READING_ORDER_LIMIT, type RecentReadingPreferences } from '../domain/local-library';
++import { parseReaderTabs, type ReaderTab } from '../domain/reader-tabs';
+ 
+ export interface ReaderSession { conversationId: string; documentId: string; mode?: 'focused' | 'split' | 'closed' }
+ const KEY = 'learn-something.reader.session.v1';
+@@ -33,3 +34,9 @@ export function saveRecentReading(value: RecentReadingPreferences, storage?: Pic
+     return true;
+   } catch { return false; }
+ }
++
++const TABS_KEY = 'learn-something.reader.tabs.v1';
++export function loadReaderTabs(storage?: Pick<Storage, 'getItem'>): ReaderTab[] {
++  try { return parseReaderTabs(JSON.parse((storage || localStorage).getItem(TABS_KEY) || 'null')); } catch { return []; }
++}
++export function saveReaderTabs(tabs: ReaderTab[], storage?: Pick<Storage, 'setItem'>) { try { (storage || localStorage).setItem(TABS_KEY, JSON.stringify(tabs)); } catch { /* Tabs stay for this session only. */ } }
+diff --git a/outputs/client/src/components/EbookReader.tsx b/outputs/client/src/components/EbookReader.tsx
+index 5c0021d..f43109e 100644
+--- a/outputs/client/src/components/EbookReader.tsx
++++ b/outputs/client/src/components/EbookReader.tsx
+@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+ import type { CSSProperties, MouseEvent } from 'react';
+ import { createPortal } from 'react-dom';
+ import { t } from '../i18n/locale';
++import { tabShortcut } from '../domain/reader-tabs';
+ import { useLocale } from '../i18n/react';
+ import type { DocumentReaderProps } from './DocumentReader';
+ import { AnnotatedAnswer } from './AnnotatedAnswer';
+@@ -186,6 +187,7 @@ export default function EbookReader(props: DocumentReaderProps) {
+       if (event.key === 'Escape') document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+       // Keys typed in the chapter frame never reach the window's own Ctrl+F handler.
+       if (isFindShortcut(event)) { event.preventDefault(); findRef.current(findPrefill(frameDoc.getSelection()?.toString() ?? '')); }
++      if (tabShortcut(event)) { event.preventDefault(); window.dispatchEvent(new KeyboardEvent('keydown', { key: event.key, code: event.code, ctrlKey: event.ctrlKey, metaKey: event.metaKey, shiftKey: event.shiftKey, repeat: event.repeat, cancelable: true })); }
+     };
+     let frameWidth = frameRef.current?.clientWidth;
+     const resize = new ResizeObserver(() => {
+diff --git a/outputs/client/src/components/ReaderTabs.tsx b/outputs/client/src/components/ReaderTabs.tsx
+new file mode 100644
+index 0000000..118d31e
+--- /dev/null
++++ b/outputs/client/src/components/ReaderTabs.tsx
+@@ -0,0 +1,32 @@
++import { FileText, Plus, X } from 'lucide-react';
++import { t } from '../i18n/locale';
++import type { ReaderTab } from '../domain/reader-tabs';
++import './reader-tabs.css';
++
++export interface ReaderTabItem extends ReaderTab { name: string; conversationTitle: string }
++
++export function ReaderTabs({ tabs, active, disabled, onSelect, onClose, onOpenFile }: {
++  tabs: ReaderTabItem[];
++  active: ReaderTab | null;
++  disabled: boolean;
++  onSelect: (tab: ReaderTab) => void;
++  onClose: (tab: ReaderTab) => void;
++  onOpenFile: () => void;
++}) {
++  const isActive = (tab: ReaderTab) => active?.conversationId === tab.conversationId && active.documentId === tab.documentId;
++  return <div className="reader-tabs" role="tablist" aria-label={t('已打开的文件')} title={t('Ctrl+Tab 切换，Ctrl+W 关闭')}>
++    {tabs.map(tab => {
++      const selected = isActive(tab);
++      return <div key={tab.conversationId + '/' + tab.documentId} className={'reader-tab' + (selected ? ' active' : '')}
++        onAuxClick={event => { if (event.button === 1 && !disabled) { event.preventDefault(); onClose(tab); } }}>
++        <button role="tab" aria-selected={selected} className="reader-tab-label" disabled={disabled && !selected}
++          title={tab.conversationTitle && tab.conversationTitle !== tab.name ? `${tab.name}\n${tab.conversationTitle}` : tab.name}
++          onClick={() => { if (!selected) onSelect(tab); }}>
++          <FileText size={14} aria-hidden="true" /><span>{tab.name}</span>
++        </button>
++        <button className="reader-tab-close" aria-label={t('关闭 {0}', [tab.name])} disabled={disabled} onClick={() => onClose(tab)}><X size={13} /></button>
++      </div>;
++    })}
++    <button className="reader-tab-add" aria-label={t('打开其他文件')} title={t('打开其他文件')} disabled={disabled} onClick={onOpenFile}><Plus size={15} /></button>
++  </div>;
++}
+diff --git a/outputs/client/src/components/reader-tabs.css b/outputs/client/src/components/reader-tabs.css
+new file mode 100644
+index 0000000..b9c016d
+--- /dev/null
++++ b/outputs/client/src/components/reader-tabs.css
+@@ -0,0 +1,15 @@
++.document-pane-body { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
++.document-pane-view { flex: 1; min-width: 0; min-height: 0; display: flex; }
++.reader-tabs { flex: 0 0 auto; display: flex; align-items: stretch; gap: 2px; padding: 4px 6px 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; border-bottom: 1px solid var(--ls-border); background: var(--ls-sidebar); }
++.reader-tab { flex: 0 1 200px; min-width: 96px; display: flex; align-items: center; border: 1px solid transparent; border-bottom: none; border-radius: 7px 7px 0 0; color: var(--ls-muted); }
++.reader-tab:hover { background: var(--ls-hover); }
++.reader-tab.active { background: var(--ls-paper); border-color: var(--ls-border); color: var(--ls-ink); }
++.reader-tab-label { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 6px 4px 6px 10px; border: none; background: none; color: inherit; font-size: 12.5px; text-align: start; cursor: pointer; }
++.reader-tab-label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++.reader-tab-label svg { flex-shrink: 0; }
++.reader-tab-close, .reader-tab-add { display: inline-flex; align-items: center; justify-content: center; border: none; background: none; color: inherit; border-radius: 5px; cursor: pointer; }
++.reader-tab-close { width: 22px; height: 22px; margin-inline-end: 4px; opacity: 0.55; }
++.reader-tab.active .reader-tab-close, .reader-tab:hover .reader-tab-close { opacity: 1; }
++.reader-tab-close:hover, .reader-tab-add:hover { background: var(--ls-selected); }
++.reader-tab-add { flex: 0 0 28px; margin: 3px 2px 4px; color: var(--ls-muted); }
++.reader-tabs button:disabled { cursor: default; opacity: 0.4; }
+diff --git a/outputs/client/src/domain/reader-tabs.ts b/outputs/client/src/domain/reader-tabs.ts
+new file mode 100644
+index 0000000..8379cd3
+--- /dev/null
++++ b/outputs/client/src/domain/reader-tabs.ts
+@@ -0,0 +1,65 @@
++import type { Workspace } from './types';
++
++// A tab is a document inside the conversation that owns its annotations and chat;
++// switching tabs switches the active conversation too.
++export interface ReaderTab { conversationId: string; documentId: string }
++export const MAX_READER_TABS = 20;
++
++const same = (a: ReaderTab, b: ReaderTab) => a.conversationId === b.conversationId && a.documentId === b.documentId;
++export const tabIndex = (tabs: ReaderTab[], tab: ReaderTab | null | undefined) => tab ? tabs.findIndex(item => same(item, tab)) : -1;
++
++// Opening an already open document keeps its place; a new one goes right after the active tab.
++// Past the limit the oldest tab other than the new and active ones is dropped.
++export function openTab(tabs: ReaderTab[], tab: ReaderTab, activeTab?: ReaderTab | null): ReaderTab[] {
++  if (tabIndex(tabs, tab) >= 0) return tabs;
++  const at = tabIndex(tabs, activeTab);
++  const next = at >= 0 ? [...tabs.slice(0, at + 1), tab, ...tabs.slice(at + 1)] : [...tabs, tab];
++  while (next.length > MAX_READER_TABS) {
++    const victim = next.findIndex(item => !same(item, tab) && !(activeTab && same(item, activeTab)));
++    next.splice(victim, 1);
++  }
++  return next;
++}
++
++// Returns the remaining tabs and the tab to show if the closed one was showing (null: none left).
++export function closeTab(tabs: ReaderTab[], tab: ReaderTab, activeTab?: ReaderTab | null): { tabs: ReaderTab[]; next: ReaderTab | null | undefined } {
++  const at = tabIndex(tabs, tab);
++  if (at < 0) return { tabs, next: undefined };
++  const rest = tabs.filter((_, i) => i !== at);
++  if (!activeTab || !same(activeTab, tab)) return { tabs: rest, next: undefined };
++  return { tabs: rest, next: rest[Math.min(at, rest.length - 1)] ?? null };
++}
++
++export function neighbourTab(tabs: ReaderTab[], activeTab: ReaderTab | null | undefined, step: 1 | -1): ReaderTab | undefined {
++  if (tabs.length < 2) return undefined;
++  const at = tabIndex(tabs, activeTab);
++  return tabs[((at < 0 ? 0 : at + step) + tabs.length) % tabs.length];
++}
++
++// Drops tabs whose conversation was deleted or whose document is no longer attached.
++export function liveTabs(tabs: ReaderTab[], workspace: Workspace): ReaderTab[] {
++  const next = tabs.filter(tab => workspace.conversations.some(c => c.id === tab.conversationId && c.deletedAt === undefined && c.documents?.some(d => d.id === tab.documentId)));
++  return next.length === tabs.length ? tabs : next;
++}
++
++export function parseReaderTabs(value: unknown): ReaderTab[] {
++  if (!Array.isArray(value)) return [];
++  const valid = (id: unknown): id is string => typeof id === 'string' && !!id.trim() && id.length <= 200;
++  const tabs: ReaderTab[] = [];
++  for (const item of value) {
++    if (!item || !valid(item.conversationId) || !valid(item.documentId)) continue;
++    const tab = { conversationId: item.conversationId, documentId: item.documentId };
++    if (tabIndex(tabs, tab) < 0) tabs.push(tab);
++  }
++  return tabs.slice(0, MAX_READER_TABS);
++}
++
++export type TabShortcut = 'next' | 'previous' | 'close';
++export function tabShortcut(event: Pick<KeyboardEvent, 'key' | 'code' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey' | 'isComposing'>): TabShortcut | null {
++  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.isComposing) return null;
++  if (event.key === 'Tab') return event.shiftKey ? 'previous' : 'next';
++  if (event.shiftKey) return null;
++  if (event.key === 'PageDown') return 'next';
++  if (event.key === 'PageUp') return 'previous';
++  return event.code === 'KeyW' ? 'close' : null;
++}
+diff --git a/outputs/client/src/i18n/messages.ts b/outputs/client/src/i18n/messages.ts
+index 51e7c27..c2eb842 100644
+--- a/outputs/client/src/i18n/messages.ts
++++ b/outputs/client/src/i18n/messages.ts
+@@ -1,5 +1,9 @@
+ // UI-owned text only. User messages, paper text and annotations are never passed through this catalog.
+ export const english: Record<string, string> = {
++  "已打开的文件": "Open files",
++  "关闭 {0}": "Close {0}",
++  "打开其他文件": "Open another file",
++  "Ctrl+Tab 切换，Ctrl+W 关闭": "Ctrl+Tab to switch, Ctrl+W to close",
+   "收起侧边栏": "Collapse sidebar",
+   "上游 {0}": "upstream {0}",
+   "展开侧边栏": "Expand sidebar",
+diff --git a/outputs/client/src/i18n/traditional.ts b/outputs/client/src/i18n/traditional.ts
+index 020f107..bdb0eec 100644
+--- a/outputs/client/src/i18n/traditional.ts
++++ b/outputs/client/src/i18n/traditional.ts
+@@ -1,5 +1,9 @@
+ // UI catalog only; source documents and interpolated values are never converted.
+ export const traditional: Record<string, string> = {
++  "已打开的文件": "已開啟的檔案",
++  "关闭 {0}": "關閉 {0}",
++  "打开其他文件": "開啟其他檔案",
++  "Ctrl+Tab 切换，Ctrl+W 关闭": "Ctrl+Tab 切換，Ctrl+W 關閉",
+   "收起侧边栏": "收合側邊欄",
+   "上游 {0}": "上游 {0}",
+   "展开侧边栏": "展開側邊欄",
+diff --git a/outputs/client/src/i18n/translations-reader.ts b/outputs/client/src/i18n/translations-reader.ts
+index fc923a9..4210a22 100644
+--- a/outputs/client/src/i18n/translations-reader.ts
++++ b/outputs/client/src/i18n/translations-reader.ts
+@@ -1,4 +1,8 @@
+ export const reader = String.raw`
++已打开的文件|Archivos abiertos|開いているファイル|Geöffnete Dateien|الملفات المفتوحة|Fichiers ouverts
++关闭 {0}|Cerrar {0}|{0} を閉じる|{0} schließen|إغلاق {0}|Fermer {0}
++打开其他文件|Abrir otro archivo|別のファイルを開く|Weitere Datei öffnen|فتح ملف آخر|Ouvrir un autre fichier
++Ctrl+Tab 切换，Ctrl+W 关闭|Ctrl+Tab para cambiar, Ctrl+W para cerrar|Ctrl+Tab で切り替え、Ctrl+W で閉じる|Strg+Tab zum Wechseln, Strg+W zum Schließen|Ctrl+Tab للتبديل، Ctrl+W للإغلاق|Ctrl+Tab pour changer, Ctrl+W pour fermer
+ 从本地选择 PDF，直接阅读、划词提问或记下想法。|Elige un PDF local para leer, preguntar sobre el texto o tomar notas.|ローカル PDF を開き、選択した文章について質問したり、メモを残せます。|Lokale PDF öffnen, Textstellen erfragen und Gedanken notieren.|اختر PDF محليًا للقراءة وطرح الأسئلة على النص وتدوين الأفكار.|Choisissez un PDF local pour lire, poser des questions sur un passage ou prendre des notes.
+ 连接自己的 API 或本地模型，可直接获取上游模型列表。|Conecta tu API o modelo local y obtén su lista de modelos.|自分の API またはローカルモデルに接続して、モデル一覧を取得できます。|Eigene API oder lokales Modell verbinden und Modellliste abrufen.|اربط API الخاص بك أو نموذجًا محليًا لجلب قائمة النماذج.|Connectez votre API ou modèle local pour obtenir sa liste de modèles.
+ 尚未连接 AI，当前为本地演示。|Sin conexión a IA. Se usa una demostración local.|AI 未接続のため、ローカルデモを使用しています。|Keine KI-Verbindung; lokale Demo ist aktiv.|لا يوجد اتصال بالذكاء الاصطناعي؛ يُستخدم العرض المحلي.|Aucune IA connectée ; une démo locale est active.
+diff --git a/outputs/client/tests/reader-tabs.test.ts b/outputs/client/tests/reader-tabs.test.ts
+new file mode 100644
+index 0000000..4805cff
+--- /dev/null
++++ b/outputs/client/tests/reader-tabs.test.ts
+@@ -0,0 +1,70 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import { closeTab, liveTabs, MAX_READER_TABS, neighbourTab, openTab, parseReaderTabs, tabShortcut, type ReaderTab } from '../src/domain/reader-tabs';
++import { loadReaderTabs, saveReaderTabs } from '../src/adapters/reader-session';
++import type { Workspace } from '../src/domain/types';
++
++const tab = (n: number): ReaderTab => ({ conversationId: `c${n}`, documentId: `d${n}` });
++
++test('opening a tab inserts it after the active tab and keeps an already open one in place', () => {
++  const tabs = [tab(1), tab(2), tab(3)];
++  assert.deepEqual(openTab(tabs, tab(4), tab(1)), [tab(1), tab(4), tab(2), tab(3)]);
++  assert.deepEqual(openTab(tabs, tab(4)), [tab(1), tab(2), tab(3), tab(4)]);
++  assert.equal(openTab(tabs, { ...tab(2) }, tab(1)), tabs);
++});
++
++test('past the limit the oldest tab goes, never the new or the active one', () => {
++  const tabs = Array.from({ length: MAX_READER_TABS }, (_, i) => tab(i));
++  const next = openTab(tabs, tab(99), tab(0));
++  assert.equal(next.length, MAX_READER_TABS);
++  assert.deepEqual(next.slice(0, 3), [tab(0), tab(99), tab(2)]);
++});
++
++test('closing the showing tab moves to its right neighbour, then the left, then none', () => {
++  const tabs = [tab(1), tab(2), tab(3)];
++  assert.deepEqual(closeTab(tabs, tab(2), tab(2)), { tabs: [tab(1), tab(3)], next: tab(3) });
++  assert.deepEqual(closeTab(tabs, tab(3), tab(3)), { tabs: [tab(1), tab(2)], next: tab(2) });
++  assert.deepEqual(closeTab([tab(1)], tab(1), tab(1)), { tabs: [], next: null });
++  assert.deepEqual(closeTab(tabs, tab(1), tab(3)), { tabs: [tab(2), tab(3)], next: undefined });
++});
++
++test('neighbour tab wraps around and needs two tabs', () => {
++  const tabs = [tab(1), tab(2), tab(3)];
++  assert.deepEqual(neighbourTab(tabs, tab(3), 1), tab(1));
++  assert.deepEqual(neighbourTab(tabs, tab(1), -1), tab(3));
++  assert.equal(neighbourTab([tab(1)], tab(1), 1), undefined);
++});
++
++test('tabs of deleted conversations or detached documents are dropped', () => {
++  const doc = (id: string) => ({ id, name: id, kind: 'pdf' as const, mimeType: 'application/pdf', size: 1, createdAt: 0, pages: [] });
++  const conversation = (id: string, docs: string[], deletedAt?: number) => ({ id, title: id, createdAt: 0, updatedAt: 0, messages: [], annotations: [], documents: docs.map(doc), ...(deletedAt ? { deletedAt } : {}) });
++  const workspace: Workspace = { schemaVersion: 1, activeConversationId: 'c1', conversations: [conversation('c1', ['d1']), conversation('c2', ['x']), conversation('c3', ['d3'], 5)] };
++  const tabs = [tab(1), tab(2), tab(3)];
++  assert.deepEqual(liveTabs(tabs, workspace), [tab(1)]);
++  assert.equal(liveTabs([tab(1)], workspace).length, 1);
++});
++
++test('stored tabs are validated, deduplicated and survive a round trip', () => {
++  assert.deepEqual(parseReaderTabs([tab(1), tab(1), { conversationId: '', documentId: 'd' }, null, 'x', tab(2)]), [tab(1), tab(2)]);
++  assert.deepEqual(parseReaderTabs({}), []);
++  const store = new Map<string, string>();
++  const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v); } };
++  saveReaderTabs([tab(1), tab(2)], storage);
++  assert.deepEqual(loadReaderTabs(storage), [tab(1), tab(2)]);
++  store.set('learn-something.reader.tabs.v1', '{broken');
++  assert.deepEqual(loadReaderTabs(storage), []);
++});
++
++test('tab shortcuts: Ctrl+Tab and Ctrl+PageDown go forward, the Shift and PageUp forms back, Ctrl+W closes', () => {
++  const key = (key: string, extra: Partial<KeyboardEvent> = {}) => tabShortcut({ key, code: key.length === 1 ? 'Key' + key.toUpperCase() : key, ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, isComposing: false, ...extra });
++  assert.equal(key('Tab'), 'next');
++  assert.equal(key('Tab', { shiftKey: true }), 'previous');
++  assert.equal(key('PageDown'), 'next');
++  assert.equal(key('PageUp'), 'previous');
++  assert.equal(key('w'), 'close');
++  assert.equal(key('w', { shiftKey: true }), null);
++  assert.equal(key('w', { altKey: true }), null);
++  assert.equal(key('w', { ctrlKey: false }), null);
++  assert.equal(key('Tab', { isComposing: true }), null);
++  assert.equal(key('f'), null);
++});
+-- 
+2.56.0.windows.4
+

@@ -1,28 +1,28 @@
 {
     "schemaVersion":  1,
-    "version":  "1.9.4",
+    "version":  "1.10.0",
     "repo":  "James992927108/AI-PaperReader",
     "components":  [
                        {
                            "id":  "framework",
-                           "version":  "1.9.4",
-                           "file":  "AI-PaperReader-v1.9.4.zip",
+                           "version":  "1.10.0",
+                           "file":  "AI-PaperReader-v1.10.0.zip",
                            "kind":  "overlay",
                            "target":  ".",
                            "strip":  "AI-PaperReader",
-                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.4/AI-PaperReader-v1.9.4.zip",
-                           "size":  15449,
-                           "sha256":  "3160d905524ff688d2fcc57fb233e29311b54505f167a2f3f358847d6bf6208a"
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.10.0/AI-PaperReader-v1.10.0.zip",
+                           "size":  15354,
+                           "sha256":  "1c66d390057be0c0519f2224440a54ca541324196a3152110acc11fac89efba2"
                        },
                        {
                            "id":  "eatastar",
-                           "version":  "1.9.4",
-                           "file":  "eatastar-1.9.4-win-x64.zip",
+                           "version":  "1.10.0",
+                           "file":  "eatastar-1.10.0-win-x64.zip",
                            "kind":  "zip",
                            "target":  "apps/eatastar",
-                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.9.4/eatastar-1.9.4-win-x64.zip",
-                           "size":  146241839,
-                           "sha256":  "f39006b76ea05634fb96b7765d25da7d3b3c2551345ec1844918323d6de856f6"
+                           "url":  "https://github.com/James992927108/AI-PaperReader/releases/download/v1.10.0/eatastar-1.10.0-win-x64.zip",
+                           "size":  146243475,
+                           "sha256":  "a306fa2c270e5f8adbb78e404d75e51a24e997f96395faa759fde92bee8d040b"
                        },
                        {
                            "id":  "python",

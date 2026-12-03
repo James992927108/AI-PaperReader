@@ -86,6 +86,9 @@ function Get-PortableOllamaConfig([string]$json) {
 }
 
 function New-ReleaseTag([string]$repo, [string]$version) {
+    # Under Stop, PowerShell 5.1 turns git's stderr warnings (e.g. LF→CRLF) into exceptions even on
+    # success; the exit codes below decide instead.
+    $ErrorActionPreference = 'Continue'
     git -C $repo commit -q -m "Release v$version" -- outputs/client/package.json
     if ($LASTEXITCODE -ne 0) { throw "commit 版本號失敗（$repo）" }
     git -C $repo tag -a "v$version" -m "Eatastar v$version"
@@ -95,18 +98,25 @@ function New-ReleaseTag([string]$repo, [string]$version) {
 # Zips $folder (including its own name) with "/" separators: .NET Framework's
 # ZipFile.CreateFromDirectory writes "\" on Windows, which other unzip tools mishandle.
 # Zip64 is used automatically for the multi-GB model files; names are stored as UTF-8.
+# Entries are sorted and carry a fixed time, so packing the same content again gives the same
+# bytes and the sha256 already committed in config\manifest.json stays valid.
 function New-ZipFromFolder([string]$folder, [string]$zipPath, [IO.Compression.CompressionLevel]$level) {
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $base = (Resolve-Path $folder).Path
     $prefix = (Split-Path $base -Leaf) + '/'
+    $stamp = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+    $items = @(Get-ChildItem $base -Recurse -Force)
+    [Array]::Sort([string[]]($items | ForEach-Object FullName), $items, [StringComparer]::Ordinal)
     $zip = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create, [Text.Encoding]::UTF8)
     try {
-        Get-ChildItem $base -Recurse -Force | ForEach-Object {
-            $name = $prefix + $_.FullName.Substring($base.Length + 1).Replace('\', '/')
-            if ($_.PSIsContainer) {
-                if (-not (Get-ChildItem $_.FullName -Force | Select-Object -First 1)) { $null = $zip.CreateEntry("$name/") }
+        foreach ($item in $items) {
+            $name = $prefix + $item.FullName.Substring($base.Length + 1).Replace('\', '/')
+            if ($item.PSIsContainer) {
+                if (-not (Get-ChildItem $item.FullName -Force | Select-Object -First 1)) { $zip.CreateEntry("$name/").LastWriteTime = $stamp }
             } else {
-                $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $name, $level)
+                $entry = $zip.CreateEntry($name, $level); $entry.LastWriteTime = $stamp
+                $out = $entry.Open(); $in = [IO.File]::OpenRead($item.FullName)
+                try { $in.CopyTo($out) } finally { $in.Dispose(); $out.Dispose() }
             }
         }
     } finally { $zip.Dispose() }

@@ -68,6 +68,7 @@ function Get-UserGuide {
         '結束：執行 stop.cmd，釋放顯示卡記憶體。'
         '更新：程式裡「說明 → 檢查更新」；拿到 USB 更新包時，照包裡的 說明.txt 做。'
         '資料：data 資料夾是你的對話、批註與譯文，不要刪；保留英文的術語在 config\terms.txt。'
+        '需求：Windows 10/11 64 位元；有 NVIDIA 顯示卡會快很多。本機 Ollama 用 11435 埠，不會和你自己裝的 Ollama 衝突。'
         "說明與原始碼：https://github.com/$repo"
     ) -join "`r`n"
 }
@@ -96,23 +97,6 @@ $pdf2zh | Add-Member -NotePropertyName home -NotePropertyValue '../data/pdf2zh-h
 Write-Utf8 "$fw\config\pdf2zh.json" ($pdf2zh | ConvertTo-Json)
 Write-Utf8 "$fw\config\portable.json" '{ "dataDir": "../data" }'
 Write-Utf8 "$fw\config\release.json" (([ordered]@{ version = $version; repo = $repo }) | ConvertTo-Json)
-Write-Utf8 "$fw\使用說明.txt" @"
-AI-PaperReader v$version
-
-第一次安裝
-- 拿到的是完整資料夾（USB）：整個複製到電腦上，執行 start.cmd。
-- 拿到的是這個小資料夾（網路）：執行 setup.cmd，會下載約 11 GB 的程式與模型，完成後自動開啟。
-  旁邊有 packages\ 資料夾（USB）時，會先用裡面的檔案，不連網。
-
-更新
-- 程式裡「說明 → 檢查更新」，或執行 update.cmd。只會下載有變動的部分。
-- USB 更新：把拿到的 packages\ 資料夾放進這個資料夾，執行 update.cmd。
-- 對話、批註、譯文（data\）與自己加的術語（config\terms.txt）更新時不會被動到。
-
-其他
-- 用完執行 stop.cmd 釋放顯示卡記憶體。本機 Ollama 用 11435 埠，不會和你自己裝的 Ollama 衝突。
-- 需要 Windows 10/11 64 位元；有 NVIDIA 顯示卡會快很多。
-"@
 $fwZip = New-ComponentZip $fw "AI-PaperReader-v$version.zip"
 Add-Component @{ id = 'framework'; version = $version; kind = 'overlay'; target = '.'; strip = 'AI-PaperReader'; url = "$base/AI-PaperReader-v$version.zip" } $fwZip -Ours
 

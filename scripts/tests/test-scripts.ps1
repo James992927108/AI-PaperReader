@@ -66,6 +66,8 @@ Test-Case 'a release commits the version and tags it in the app repo' {
     try {
         git -C $repo init -q -b main; git -C $repo config user.email t@example.invalid; git -C $repo config user.name t
         New-Item -ItemType Directory "$repo\outputs\client" | Out-Null
+        # LF content under eol=crlf makes git warn on stderr, which must not fail the release.
+        [IO.File]::WriteAllText("$repo\.gitattributes", "* text eol=crlf`n")
         [IO.File]::WriteAllText("$repo\outputs\client\package.json", '{"version":"1.0.0"}'); git -C $repo add -A; git -C $repo commit -q -m init
         [IO.File]::WriteAllText("$repo\outputs\client\package.json", '{"version":"1.1.0"}')
         New-ReleaseTag $repo '1.1.0'
@@ -88,6 +90,18 @@ Test-Case 'zip entries use forward slashes and keep non-ASCII names' {
         if ($names | Where-Object { $_.Contains('\') }) { throw "有反斜線：$($names -join ', ')" }
         if ('AI-PaperReader/使用說明.txt' -notin $names) { throw "缺少檔案：$($names -join ', ')" }
         if ('AI-PaperReader/data/MarginChat/' -notin $names) { throw "缺少空資料夾：$($names -join ', ')" }
+    } finally { Remove-Item $dir -Recurse -Force }
+}
+
+Test-Case 'packing the same content again gives the same zip' {
+    $dir = New-TempDir
+    try {
+        New-Item -ItemType Directory "$dir\AI-PaperReader\config" | Out-Null
+        foreach ($f in 'b.txt', 'a.txt', 'config\c.json') { [IO.File]::WriteAllText("$dir\AI-PaperReader\$f", $f) }
+        New-ZipFromFolder "$dir\AI-PaperReader" "$dir\one.zip" ([IO.Compression.CompressionLevel]::Optimal)
+        (Get-Item "$dir\AI-PaperReader\a.txt").LastWriteTime = (Get-Date).AddDays(-3)
+        New-ZipFromFolder "$dir\AI-PaperReader" "$dir\two.zip" ([IO.Compression.CompressionLevel]::Optimal)
+        Assert-Equal (Get-FileHash "$dir\one.zip").Hash (Get-FileHash "$dir\two.zip").Hash 'zip hash'
     } finally { Remove-Item $dir -Recurse -Force }
 }
 
