@@ -31,7 +31,7 @@ class WorkerTest(unittest.TestCase):
         self.dir.cleanup()
 
     def request(self, **extra):
-        return {"id": "a", "source": self.src, "pages": [2], "output": self.out, **extra}
+        return {"id": "a", "source": self.src, "pages": [2], "output": self.out, "model": "qwen4-35b-a3b", **extra}
 
     def test_request_writes_mono_and_reports_ok(self):
         def fake(**kwargs):
@@ -43,6 +43,16 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(self.calls[0]["pages"], [2])
         self.assertEqual(self.calls[0]["thread"], 1)
         self.assertEqual(self.calls[0]["stream"], b"%PDF-SOURCE")
+        self.assertEqual(self.calls[0]["service"], "openailiked:qwen4-35b-a3b")
+
+    def test_each_request_uses_the_model_it_names(self):
+        def fake(**kwargs):
+            self.calls.append(kwargs)
+            return b"MONO", b"DUAL"
+        worker = Worker(translate=fake, out=self.messages.append, select=keep)
+        worker.handle(self.request(id="a", model="qwen3.5-9b"))
+        worker.handle(self.request(id="b", model="qwen4-35b-a3b"))
+        self.assertEqual([call["service"] for call in self.calls], ["openailiked:qwen3.5-9b", "openailiked:qwen4-35b-a3b"])
 
     def test_paragraph_progress_is_reported_per_page_of_the_batch(self):
         def fake(progress, **kwargs):
@@ -54,6 +64,39 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(reports[2], {"page": 0, "pages": 2, "done": 2, "total": 2})
         self.assertEqual(reports[-1], {"page": 1, "pages": 2, "done": 1, "total": 5})
         self.assertEqual(self.messages[-1], {"id": "a", "ok": True})
+
+    def test_progress_reports_token_weighted_speed_and_resets_each_batch(self):
+        def fake(progress, metrics, **kwargs):
+            progress(0, 2)
+            metrics({"predicted_n": 10, "predicted_ms": 1000, "prompt_n": 100, "prompt_ms": 500})
+            progress(1, 2)
+            metrics({"predicted_n": 90, "predicted_ms": 3000, "prompt_n": 200, "prompt_ms": 500})
+            progress(2, 2)
+            return b"MONO", b"DUAL"
+        worker = Worker(translate=fake, out=self.messages.append, select=keep)
+        worker.handle(self.request())
+        reports = [m["progress"] for m in self.messages if "progress" in m]
+        self.assertNotIn("tokensPerSecond", reports[0])
+        self.assertEqual(reports[1]["tokensPerSecond"], 10)
+        self.assertEqual(reports[-1]["tokensPerSecond"], 25)
+        self.assertEqual(reports[-1]["promptTokensPerSecond"], 300)
+        self.messages.clear()
+        worker.handle(self.request(id="b"))
+        self.assertNotIn("tokensPerSecond", self.messages[0]["progress"])
+
+    def test_missing_or_invalid_timings_do_not_invent_speed(self):
+        def fake(progress, metrics, **kwargs):
+            for timing in [None, {}, {"predicted_n": True, "predicted_ms": 5},
+                           {"predicted_n": 10, "predicted_ms": 0},
+                           {"predicted_n": -1, "predicted_ms": 3},
+                           {"predicted_n": 10, "predicted_ms": float("nan")}]:
+                metrics(timing)
+            progress(0, 1); progress(1, 1)
+            return b"MONO", b"DUAL"
+        Worker(translate=fake, out=self.messages.append, select=keep).handle(self.request())
+        self.assertTrue(self.messages[-1]["ok"])
+        for message in self.messages[:-1]:
+            self.assertNotIn("tokensPerSecond", message["progress"])
 
     def test_paragraphs_of_requested_pages_are_written_beside_the_batch(self):
         item = {"src": "Hello", "dst": "你好", "box": [72, 600, 300, 620]}
@@ -117,6 +160,9 @@ class WorkerTest(unittest.TestCase):
             {"id": "a", "source": self.src, "pages": [-1], "output": self.out},
             {"id": "a", "source": self.src, "pages": [1.5], "output": self.out},
             {"id": "a", "source": self.src, "pages": [True], "output": self.out},
+            {"id": "a", "source": self.src, "pages": [2], "output": self.out},
+            {"id": "a", "source": self.src, "pages": [2], "output": self.out, "model": ""},
+            {"id": "a", "source": self.src, "pages": [2], "output": self.out, "model": 3},
         ]
         for request in bad:
             worker.handle(request)
@@ -145,7 +191,7 @@ class SelectPagesTest(unittest.TestCase):
             Path(src).write_bytes(b"%PDF")
             out = os.path.join(folder, "batch-3-4.pdf")
             Worker(translate=lambda **kwargs: (b"FULL-MONO", b"DUAL"), out=messages.append, select=select).handle(
-                {"id": "a", "source": src, "pages": [2, 3], "output": out})
+                {"id": "a", "source": src, "pages": [2, 3], "output": out, "model": "qwen4-35b-a3b"})
             self.assertEqual(Path(out).read_bytes(), b"ONLY-[2, 3]")
         self.assertEqual(selected, [(b"FULL-MONO", [2, 3])])
         self.assertEqual(messages[-1], {"id": "a", "ok": True})

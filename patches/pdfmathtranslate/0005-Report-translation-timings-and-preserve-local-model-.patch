@@ -1,0 +1,187 @@
+From ac5a33e2060f332f0d56baa382840987846f6c31 Mon Sep 17 00:00:00 2001
+From: AnthonyTeng <16150874+James992927108@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 19:34:52 +0800
+Subject: [PATCH] Report translation timings and preserve local model request
+ settings
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ pdf2zh/high_level.py    |  3 +++
+ pdf2zh/translator.py    | 19 ++++++++++++++
+ test/test_kernel.py     |  5 ++--
+ test/test_translator.py | 57 +++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 82 insertions(+), 2 deletions(-)
+
+diff --git a/pdf2zh/high_level.py b/pdf2zh/high_level.py
+index d11170ae..ca33e7e0 100644
+--- a/pdf2zh/high_level.py
++++ b/pdf2zh/high_level.py
+@@ -100,6 +100,7 @@ def translate_patch(
+     text_items=None,
+     paragraph_progress=None,
+     paragraph_texts=None,
++    translation_metrics=None,
+     **kwarg: Any,
+ ) -> None:
+     if ultrafast and not thread:
+@@ -129,6 +130,7 @@ def translate_patch(
+     device.on_progress = paragraph_progress
+     # Called as (page, paragraphs, width, height) once a page is translated; page is 0-based.
+     device.on_paragraphs = paragraph_texts
++    device.translator.on_metrics = translation_metrics
+     device.translator.no_cache = ultrafast and ignore_cache
+     obj_patch = {}
+     interpreter = PDFPageInterpreterEx(rsrcmgr, device, obj_patch)
+@@ -405,6 +407,7 @@ def translate_stream(
+     perf=None,
+     paragraph_progress=None,
+     paragraph_texts=None,
++    translation_metrics=None,
+     **kwarg: Any,
+ ):
+     if ultrafast and not thread:
+diff --git a/pdf2zh/translator.py b/pdf2zh/translator.py
+index bbc049c5..e88b7f4a 100644
+--- a/pdf2zh/translator.py
++++ b/pdf2zh/translator.py
+@@ -1098,6 +1098,15 @@ class OpenAIlikedTranslator(OpenAITranslator):
+         stream_val = self.envs.get("OPENAILIKED_STREAM", "false").lower()
+         self.stream = stream_val == "true"
+ 
++    def _report_timings(self, timings):
++        callback = getattr(self, "on_metrics", None)
++        if not callable(callback) or not isinstance(timings, dict):
++            return
++        try:
++            callback(timings)
++        except Exception:
++            logger.warning("翻譯 timings 回報失敗")
++
+     def do_translate(self, text) -> str:
+         """Override to support configurable streaming."""
+         response = self.client.chat.completions.create(
+@@ -1105,10 +1114,18 @@ class OpenAIlikedTranslator(OpenAITranslator):
+             **self.options,
+             messages=self.prompt(text, self.prompttext),
+             stream=self.stream,
++            # Local thinking models (llama-server) otherwise reason before every paragraph.
++            extra_body={
++                "reasoning_effort": "none",
++                "chat_template_kwargs": {"enable_thinking": False},
++            },
+         )
++        timings = None
+         if self.stream:
+             collected = []
+             for chunk in response:
++                if isinstance(getattr(chunk, "timings", None), dict):
++                    timings = chunk.timings
+                 if chunk.choices and chunk.choices[0].delta.content:
+                     collected.append(chunk.choices[0].delta.content)
+             content = "".join(collected).strip()
+@@ -1117,6 +1134,8 @@ class OpenAIlikedTranslator(OpenAITranslator):
+                 if hasattr(response, "error"):
+                     raise ValueError("Error response from Service", response.error)
+             content = response.choices[0].message.content.strip()
++            timings = getattr(response, "timings", None)
++        self._report_timings(timings)
+         content = self.think_filter_regex.sub("", content).strip()
+         return content
+ 
+diff --git a/test/test_kernel.py b/test/test_kernel.py
+index e7715712..d7c0c2fd 100644
+--- a/test/test_kernel.py
++++ b/test/test_kernel.py
+@@ -602,11 +602,12 @@ class TestV2BridgeEndToEnd(unittest.TestCase):
+         from pdf2zh.kernel.v2_bridge import request_to_cli_args
+         from pdf2zh.kernel.protocol import TranslateRequest
+ 
+-        req = TranslateRequest(files=["/some/dir/test.pdf"])
++        source = Path("some/dir/test.pdf").resolve()
++        req = TranslateRequest(files=[str(source)])
+         args = request_to_cli_args(req)
+         self.assertIn("--output", args)
+         idx = args.index("--output")
+-        self.assertEqual(args[idx + 1], "/some/dir")
++        self.assertEqual(args[idx + 1], str(source.parent))
+ 
+     def test_output_resolved_to_absolute_path(self):
+         from pathlib import Path
+diff --git a/test/test_translator.py b/test/test_translator.py
+index fb247cd8..274678f4 100644
+--- a/test/test_translator.py
++++ b/test/test_translator.py
+@@ -177,6 +177,62 @@ class TestOpenAIlikedTranslator(unittest.TestCase):
+         )
+         self.assertIsNone(translator.envs["OPENAILIKED_API_KEY"])
+ 
++    def test_reports_llama_timings_without_changing_the_translation(self):
++        ConfigManager.clear()
++        translator = OpenAIlikedTranslator("en", "zh", None, envs=self.default_envs)
++        timing = {"predicted_n": 100, "predicted_ms": 4000, "prompt_n": 300, "prompt_ms": 1000}
++        translator.client = mock.Mock()
++        translator.client.chat.completions.create.return_value = mock.Mock(
++            choices=[mock.Mock(message=mock.Mock(content="你好"))], timings=timing)
++        reports = []
++        translator.on_metrics = reports.append
++        self.assertEqual(translator.do_translate("Hello"), "你好")
++        self.assertEqual(reports, [timing])
++
++    def test_streaming_reports_final_chunk_timings(self):
++        ConfigManager.clear()
++        translator = OpenAIlikedTranslator("en", "zh", None, envs=self.default_envs)
++        translator.stream = True
++        timing = {"predicted_n": 2, "predicted_ms": 100}
++        translator.client = mock.Mock()
++        translator.client.chat.completions.create.return_value = [
++            mock.Mock(choices=[mock.Mock(delta=mock.Mock(content="你好"))], timings=None),
++            mock.Mock(choices=[], timings=timing),
++        ]
++        reports = []
++        translator.on_metrics = reports.append
++        self.assertEqual(translator.do_translate("Hello"), "你好")
++        self.assertEqual(reports, [timing])
++
++    def test_metrics_callback_failure_does_not_break_translation(self):
++        ConfigManager.clear()
++        translator = OpenAIlikedTranslator("en", "zh", None, envs=self.default_envs)
++        translator.client = mock.Mock()
++        translator.client.chat.completions.create.return_value = mock.Mock(
++            choices=[mock.Mock(message=mock.Mock(content="你好"))], timings={"predicted_n": 2, "predicted_ms": 100})
++        translator.on_metrics = mock.Mock(side_effect=RuntimeError("metrics unavailable"))
++        self.assertEqual(translator.do_translate("Hello"), "你好")
++        translator.on_metrics.assert_called_once()
++
++    def test_requests_turn_reasoning_off(self):
++        """Local thinking models (Qwen4, qwen3.5) would otherwise reason before every paragraph."""
++        ConfigManager.clear()
++        translator = OpenAIlikedTranslator(
++            lang_in="en", lang_out="zh", model=None, envs=self.default_envs
++        )
++        create = mock.Mock(
++            return_value=mock.Mock(
++                choices=[mock.Mock(message=mock.Mock(content="你好"))]
++            )
++        )
++        translator.client = mock.Mock()
++        translator.client.chat.completions.create = create
++        self.assertEqual(translator.do_translate("Hello"), "你好")
++        self.assertEqual(
++            create.call_args.kwargs["extra_body"],
++            {"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False}},
++        )
++
+ 
+ class TestOllamaTranslator(unittest.TestCase):
+     def test_do_translate(self):
+@@ -200,6 +256,7 @@ class TestOllamaTranslator(unittest.TestCase):
+                     "temperature": translator.options["temperature"],
+                     "num_predict": translator.options["num_predict"],
+                 },
++                think=False,
+             )
+             self.assertEqual("天空呈现蓝色是因为...", translated_result)
+ 
+-- 
+2.56.0.windows.4
+

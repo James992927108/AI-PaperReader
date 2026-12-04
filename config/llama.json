@@ -1,0 +1,8 @@
+{
+  "executable": "../apps/llama.cpp/llama-server.exe",
+  "modelsPreset": "llama-models.ini",
+  "logDir": "../logs",
+  "host": "http://127.0.0.1:11434",
+  "defaultModel": "qwen3.5-9b",
+  "upgradeModel": "qwen4-35b-a3b"
+}

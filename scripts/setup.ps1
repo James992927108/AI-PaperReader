@@ -219,7 +219,7 @@ $work = foreach ($component in $plan.components) {
     Write-Progress -Id 1 -Activity "檢查元件 $index / $($plan.components.Count)" -Status "$($component.id)（$(Format-Size $component.size)）" -PercentComplete ([int](100 * ($index - 1) / $plan.components.Count))
     $target = if ($component.kind -eq 'overlay') { $Root } else { Resolve-Target $component.target }
     $have = $installed[$component.id]
-    $item = if ($have -and $have.sha256 -eq $component.sha256 -and (Test-Path $target)) { [pscustomobject]@{ Component = $component; Action = 'skip'; File = $null } }
+    $item = if ($have -and $have.sha256 -eq $component.sha256 -and $have.target -eq $component.target -and $have.kind -eq $component.kind -and $have.strip -eq $component.strip -and (Test-Path $target)) { [pscustomobject]@{ Component = $component; Action = 'skip'; File = $null } }
     else {
         $local = Find-Local $component $folders
         if ($local) { [pscustomobject]@{ Component = $component; Action = 'local'; File = $local } }
@@ -253,7 +253,7 @@ foreach ($item in $todo) {
     "→ $($component.id) $($component.version)"
     $file = if ($item.Action -eq 'local') { $item.File } else { Get-Remote $component }
     Install-Component $component $file
-    $installed[$component.id] = [pscustomobject]@{ version = $component.version; sha256 = $component.sha256 }
+    $installed[$component.id] = [pscustomobject]@{ version = $component.version; sha256 = $component.sha256; target = $component.target; kind = $component.kind; strip = $component.strip }
     # Written after every component, so an interrupted run resumes where it stopped.
     # The version changes only once every component is in: an interrupted update still reports the old one.
     Write-JsonAtomic $InstalledPath ([pscustomobject]@{ schemaVersion = 1; version = $installedVersion; components = [pscustomobject]$installed })

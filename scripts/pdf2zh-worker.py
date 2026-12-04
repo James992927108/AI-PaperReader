@@ -4,7 +4,8 @@ Eatastar's main process starts this script with the pdf2zh venv's Python and
 talks to it over stdin/stdout, one JSON object per line (UTF-8):
 
   worker -> {"ready": true}                       once the layout model is loaded
-  main   -> {"id", "source", "pages", "output"}   pages are 0-based; absolute paths
+  main   -> {"id", "source", "pages", "output", "model"}
+                                                   pages are 0-based; absolute paths; model is a llama-server model name
   worker -> {"id", "progress": {"page", "pages", "done", "total"}}
                                                    paragraphs done on the page-th (0-based) of the batch's pages
   worker -> {"id", "ok": true}                     "output" holds only the requested pages, in order;
@@ -14,11 +15,13 @@ talks to it over stdin/stdout, one JSON object per line (UTF-8):
   main   -> {"cancel": id}                         cancel a running or queued request
 
 Loading the layout model once saves ~10 s per batch compared with the CLI.
-Settings (model, languages, prompt) come from config/pdf2zh.json; Ollama's
-address comes from the environment Eatastar passes (config/ollama.json).
+Settings (languages, prompt) come from config/pdf2zh.json. Each request names the
+model chosen in the reader; the llama-server address comes from the environment
+Eatastar passes (OPENAILIKED_BASE_URL, from config/llama.json).
 Logs go to stderr only; stdout carries protocol messages.
 """
 import json
+import math
 import os
 import queue
 import sys
@@ -75,6 +78,8 @@ def _valid(request):
         and isinstance(pages, list)
         and len(pages) > 0
         and all(type(page) is int and page >= 0 for page in pages)
+        and isinstance(request.get("model"), str)
+        and request["model"] != ""
     )
 
 
@@ -116,19 +121,37 @@ class Worker:
             stream = Path(request["source"]).read_bytes()
             pages = list(request["pages"])
             page = -1
+            metrics_lock = threading.Lock()
+            totals = {"predicted": [0, 0], "prompt": [0, 0]}
+
+            def metrics(timings):
+                if not isinstance(timings, dict):
+                    return
+                with metrics_lock:
+                    for kind in totals:
+                        tokens, ms = timings.get(kind + "_n"), timings.get(kind + "_ms")
+                        if all(type(value) in (int, float) and math.isfinite(value) and value > 0 for value in (tokens, ms)):
+                            totals[kind][0] += tokens
+                            totals[kind][1] += ms
 
             def progress(done, total):
                 nonlocal page
                 if done == 0:
                     page += 1
-                self._out({"id": request_id, "progress": {"page": max(page, 0), "pages": len(pages), "done": done, "total": total}})
+                report = {"page": max(page, 0), "pages": len(pages), "done": done, "total": total}
+                with metrics_lock:
+                    for kind, key in (("predicted", "tokensPerSecond"), ("prompt", "promptTokensPerSecond")):
+                        tokens, ms = totals[kind]
+                        if ms > 0:
+                            report[key] = tokens * 1000 / ms
+                self._out({"id": request_id, "progress": report})
 
             texts = {}
 
             def paragraphs(page_number, items, width, height):
                 texts[page_number] = {"width": width, "height": height, "paragraphs": items}
 
-            mono, _dual = self._translate(stream=stream, pages=pages, thread=1, cancellation_event=event, progress=progress, paragraphs=paragraphs)
+            mono, _dual = self._translate(stream=stream, pages=pages, thread=1, cancellation_event=event, progress=progress, metrics=metrics, paragraphs=paragraphs, service="openailiked:" + request["model"])
             # The paragraphs file is written first: a batch PDF that exists always has it.
             sidecar = paragraphs_path(output)
             Path(sidecar + ".tmp").write_text(json.dumps(paragraphs_document(texts, request["pages"]), ensure_ascii=False), encoding="utf-8")
@@ -167,16 +190,16 @@ def main():
     model = OnnxModel.load_available()
     ModelInstance.value = model
     prompt = Template(prompt_path.read_text(encoding="utf-8"))
-    service = "ollama:" + config["model"]
     terms_path = (config_path.parent / config.get("terms", "terms.txt")).resolve()
 
-    def translate(stream, pages, thread, cancellation_event, progress=None, paragraphs=None):
+    def translate(stream, pages, thread, cancellation_event, service, progress=None, metrics=None, paragraphs=None):
         # Read for every batch, so edits to the term list apply without restarting Eatastar.
         terms.set_user_terms(load_terms(terms_path, terms.read_terms_file))
         return translate_stream(
             stream=stream, pages=pages, lang_in=config["langIn"], lang_out=config["langOut"],
             service=service, thread=thread, model=model, prompt=prompt,
             cancellation_event=cancellation_event, paragraph_progress=progress, paragraph_texts=paragraphs,
+            translation_metrics=metrics,
         )
 
     sys.stdin.reconfigure(encoding="utf-8")

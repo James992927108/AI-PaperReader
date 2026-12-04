@@ -2,7 +2,6 @@
   "python": "../apps/pdf2zh/Scripts/python.exe",
   "worker": "../scripts/pdf2zh-worker.py",
   "prompt": "../scripts/prompt-zh-TW.txt",
-  "model": "qwen3.5-9b-nothink",
   "langIn": "en",
   "langOut": "zh-TW",
   "cacheLimitMB": 2048

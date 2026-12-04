@@ -85,6 +85,27 @@ function Get-PortableOllamaConfig([string]$json) {
     $config
 }
 
+function Get-PortableLlamaConfig([string]$json, [switch]$WithQwen4) {
+    $config = $json | ConvertFrom-Json
+    $config | Add-Member -NotePropertyName host -NotePropertyValue 'http://127.0.0.1:11435' -Force
+    if (-not $WithQwen4) { $config.PSObject.Properties.Remove('upgradeModel') }
+    $config
+}
+
+function Get-PortableLlamaPreset([string]$text, [switch]$WithQwen4) {
+    if ($WithQwen4) { return $text }
+    # 保留全域與 wildcard 設定；未安裝的模型不能註冊進 router。
+    [regex]::Replace($text, '(?ms)^\[qwen4-35b-a3b\][^\r\n]*\r?\n.*?(?=^\[|\z)', '')
+}
+
+function Test-ComponentChanged($old, $current) {
+    if (-not $old) { return $true }
+    foreach ($key in 'sha256', 'target', 'kind', 'strip') {
+        if ($old.$key -ne $current.$key) { return $true }
+    }
+    $false
+}
+
 function New-ReleaseTag([string]$repo, [string]$version) {
     # Under Stop, PowerShell 5.1 turns git's stderr warnings (e.g. LF→CRLF) into exceptions even on
     # success; the exit codes below decide instead.

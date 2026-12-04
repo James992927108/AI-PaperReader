@@ -23,10 +23,10 @@
 |---|---|---|
 | Eatastar 閱讀器（本機版 v1.x，上游 0.1.45） | `src\eatastar` 編譯 | `apps\eatastar` |
 | pdf2zh 翻譯（1.9.12） | `src\pdfmathtranslate` 安裝 | `apps\pdf2zh` |
-| Ollama 0.40.18 | 官方 Release | `apps\ollama` |
-| 模型 qwen3.5 9B（問答）、4B（翻譯），各有 `-nothink` 別名 | registry.ollama.ai | `models\ollama` |
+| llama.cpp `llama-server`（b12973，CUDA 12，router 模式） | 官方 prebuilt | `apps\llama.cpp` |
+| 模型 qwen3.5 9B（預設，聊天與背景翻譯）、Qwen4 35B-A3B（UD-Q4_K_M，可在聊天切換，或在閱讀設定「用 Qwen4 重新翻譯」）；同時只載入一個 | Hugging Face、registry.ollama.ai | `models\gguf`（hard link） |
 
-設定在 `config\`：`ollama.json`（Ollama 與 64k context）、`pdf2zh.json`（頁面翻譯）、`terms.txt`（保留英文的術語，由 `terms.default.txt` 複製）。
+設定在 `config\`：`llama.json`（llama-server 位址、預設模型）、`llama-models.ini`（每個模型的參數、64k context）、`pdf2zh.json`（頁面翻譯）、`terms.txt`（保留英文的術語，由 `terms.default.txt` 複製）。
 
 ## 三個 repo
 
